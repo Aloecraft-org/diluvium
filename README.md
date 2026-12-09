@@ -450,6 +450,8 @@ Every sample in it was run against the tree.
 The `diluvium` binary answers the `host` library itself (files, SQLite,
 subprocesses, crypto, the clock) with the rights a Lua script has, so a program
 that uses it needs nothing else to run: **[`examples/01-host-calls`](examples/01-host-calls)**.
+`require("argcli")` gives a program subcommands, checked flags, `--help` and tab
+completion from one table: **[`examples/02-argcli`](examples/02-argcli)**.
 To run the same program sandboxed, under capabilities, use
 **[`diluvium-drt`](https://github.com/Aloecraft-org/diluvium-drt)** — one binary that
 embeds the language and implements the host protocol, with connectors, listeners and
