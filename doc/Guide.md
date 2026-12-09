@@ -918,7 +918,10 @@ flag and exits with status 2.
 
 A `path` is checked through the host call `fs/stat`: `exists`, `kind`
 (`"file"` or `"dir"`), `not_kind`, `readable`, `writable`. A path the host
-refuses is reported as outside the program's grant, never as missing.
+refuses is reported as outside the program's grant, never as missing. Before
+that, every `path` is announced with `fs/claim` (`access = "readwrite"` when
+the spec says `writable`), which is where a host that grants by path can
+grant a path the person typed. The `diluvium` binary answers yes to all.
 
 `cli:main(arg)` parses, runs the chosen command's `run(opts)` and exits with
 what it returns. `cli:parse(arg)` answers `{opts, command, path}` or

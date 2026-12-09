@@ -12,8 +12,8 @@
 --   }
 --   return cli:main(arg)
 --
--- Pure Lua: nothing here reaches outside the state except `argcli.stat`,
--- which a path check calls and a host may replace. src/dargcli_src.h is this
+-- Pure Lua: nothing here reaches outside the state except `argcli.claim`
+-- and `argcli.stat`, which a path argument calls and a host may replace. src/dargcli_src.h is this
 -- file as bytes (script/embed_lib.lua writes it), which is how the binary
 -- answers `require("argcli")` with nothing installed beside it.
 
@@ -30,6 +30,7 @@ local argcli = {}
 --   cli:main(argv)                  `run`, then `argcli.exit` with its code
 --   cli:help(names)  -> string      the help of the command at that path
 --   cli:complete(words) -> list     candidates for the last of `words`
+--   argcli.claim(path, access)      what a path argument asks first; replaceable
 --   argcli.stat(path)               what a path check asks; replaceable
 --   argcli.exit(code)               how `main` ends the program; replaceable
 --
@@ -55,10 +56,13 @@ local HELP_SHORT, HELP_LONG = "-h", "--help"
 local COMPLETE_FLAG = "--argcli-complete"
 local COMPLETIONS_FLAG = "--argcli-completions"
 local FILES_MARK = ":files"
--- The host call a path check makes, and the reply status that means the
+-- The host calls a path argument makes, and the reply status that means the
 -- path is outside the program's grant (doc/Hostcall.md).
+local CLAIM_CALL = "fs/claim"
 local STAT_CALL = "fs/stat"
 local STATUS_DENIED = "denied"
+-- What a claim asks for: the second when the spec says `writable`.
+local ACCESS_READ, ACCESS_WRITE = "read", "readwrite"
 local DEFAULT_NAME = "program"
 local HELP_INDENT, HELP_GAP = 2, 2
 -- An unknown word this close to a known one is offered as "did you mean".
@@ -183,18 +187,31 @@ local function sorted_keys(t)
   return keys
 end
 
--- ==== depth: the path check's question ====
+-- ==== depth: the two questions a path argument asks its host ====
+
+local function ask_host(call, args)
+  local h = _ENV.host
+  if type(h) ~= "table" or type(h.try) ~= "function" then
+    return nil, "error", "this host answers no " .. call
+  end
+  return h.try(call, args)
+end
+
+-- A path the person typed is theirs to hand over, so the program says which
+-- word it is and what it means to do with it, before it touches the file. A
+-- host that grants by path (drt) may answer by granting exactly that; plain
+-- diluvium has nothing to grant. The answer is not acted on here: a host
+-- that refuses, or knows no such call, says so when the path is used.
+function argcli.claim(path, access)
+  return ask_host(CLAIM_CALL, { path = path, access = access })
+end
 
 -- Answers { exists, kind = "file"|"dir"|"other", readable, writable }, or
 -- nil, status, detail. `writable` for a path that is not there says whether
 -- it could be created. The default asks the host, so plain diluvium answers
 -- with the rights a script has and a host with grants answers inside them.
 function argcli.stat(path)
-  local h = _ENV.host
-  if type(h) ~= "table" or type(h.try) ~= "function" then
-    return nil, "error", "this host answers no " .. STAT_CALL
-  end
-  local value, status, detail = h.try(STAT_CALL, { path = path })
+  local value, status, detail = ask_host(STAT_CALL, { path = path })
   if value == nil then return nil, status, detail end
   return value
 end
@@ -240,6 +257,7 @@ end
 
 function convert.path(raw, spec)
   if raw == "" then return nil, "expected a path, got an empty word" end
+  argcli.claim(raw, spec.writable and ACCESS_WRITE or ACCESS_READ)
   if not spec.asks_host then return raw end
   local st, status, detail = argcli.stat(raw)
   if st == nil then

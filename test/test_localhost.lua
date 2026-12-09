@@ -97,6 +97,13 @@ eq(host.call("fs/stat", { path = "no-such-name-here" }).writable, true,
 raises(function() host.call("fs/stat", {}) end, "args.path must be a string",
        "fs/stat without a path says what it needs")
 
+-- fs/claim: nothing to grant here, so every well-formed claim is yes
+eq(host.call("fs/claim", { path = "anything" }), true, "fs/claim answers true")
+eq(host.call("fs/claim", { path = "x", access = "readwrite" }), true,
+   "fs/claim for writing answers true")
+raises(function() host.call("fs/claim", { path = "x", access = "all" }) end,
+       "args.access must be", "fs/claim refuses an access it does not know")
+
 -- ---- exec ------------------------------------------------------------
 
 local probe = host.exec.try_run({ "sh", "-c", "exit 0" })

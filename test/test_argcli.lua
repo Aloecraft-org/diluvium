@@ -336,8 +336,9 @@ local world = {
     ["new"] = { exists = false, writable = true },
     ["nowhere/new"] = { exists = false, writable = false },
 }
-local asked = 0
-local real_stat = argcli.stat
+local asked, claims = 0, {}
+local real_stat, real_claim = argcli.stat, argcli.claim
+argcli.claim = function(p, access) claims[#claims + 1] = p .. ":" .. access end
 argcli.stat = function(p)
     asked = asked + 1
     if p == "outside" then return nil, "denied", "not in scope" end
@@ -353,7 +354,10 @@ end
 local v, why
 v = check({}, "anything")
 eq(v, "anything", "a path with no check is taken as written")
-eq(asked, 0, "  and asks the host nothing")
+eq(asked, 0, "  with no stat")
+eq(claims[#claims], "anything:read", "  and claimed for reading")
+check({ writable = true }, "new")
+eq(claims[#claims], "new:readwrite", "a writable path is claimed for writing")
 v = check({ exists = true }, "a.txt")
 eq(v, "a.txt", "exists: a file that is there")
 v, why = check({ exists = true }, "ghost")
@@ -385,7 +389,7 @@ ok(not why:find("does not exist", 1, true), "  and does not say it is missing")
 v, why = check({ exists = true }, "broken")
 has(why, "cannot check 'broken': 'broken': Input/output error",
     "another failure is passed on in the host's words")
-argcli.stat = real_stat
+argcli.stat, argcli.claim = real_stat, real_claim
 
 -- ---- path checks, against this host's fs/stat ---------------------------
 
