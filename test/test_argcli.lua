@@ -120,6 +120,12 @@ eq(r.opts.input, "-", "a lone dash is an argument")
 r = parse("cmd_a", "-i", "1", "-i", "2", "f")
 eq(r.opts.ijk, 2, "a repeated single flag keeps the last value")
 
+-- no command line at all is no words
+local _, none = cli:parse(nil)
+has(none.text, "expected a command", "a nil argv reads as no words")
+raises(function() cli:parse("cmd_a") end, "takes the list of words",
+       "a string is not a command line")
+
 -- subcommands, four deep
 r = parse("cmd_b", "sub1", "subsub1", "subsubsub1")
 eq(r.path, "xyz cmd_b sub1 subsub1 subsubsub1", "four levels of command")

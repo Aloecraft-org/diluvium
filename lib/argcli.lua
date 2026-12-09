@@ -44,7 +44,9 @@ local argcli = {}
 --   checks     min, max (integer, number); choices (string, integer, number);
 --              exists, kind, not_kind, readable, writable (path)
 --
--- `argv` is Lua's `arg`: the words at 1..n, the program's name at 0.
+-- `argv` is Lua's `arg`: the words at 1..n, the program's name at 0. A host
+-- that gave the program no command line leaves `arg` nil, which reads as no
+-- words.
 
 -- Configurable.
 local EXIT_OK, EXIT_USAGE = 0, 2
@@ -915,10 +917,10 @@ local Cli = {}
 Cli.__index = Cli
 
 function Cli:parse(argv)
-  if type(argv) ~= "table" then
+  if argv ~= nil and type(argv) ~= "table" then
     error("argcli: parse takes the list of words, as Lua's `arg`", 2)
   end
-  return parse(self.root, argv)
+  return parse(self.root, argv or {})
 end
 
 function Cli:help(names)
