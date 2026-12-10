@@ -886,6 +886,50 @@ named keys, `host.spawn`. On WASI, `exec` and `sql` are refused too.
 `examples/01-host-calls` is one program run both ways. `--queue-host` keeps
 the queue pair, for a program that answers its own hostcalls.
 
+### Command lines: `argcli`
+
+`require("argcli")` answers a library that turns a table into a command
+line. It is written in Lua (`lib/argcli.lua`) and carried inside the binary,
+so it is there wherever `require` is.
+
+```lua
+local argcli = require("argcli")
+local cli = argcli.command {
+  name = "xyz", help = "Does xyz things",
+  commands = {
+    { name = "cmd_a", help = "The first thing",
+      flags = { { "-i", "--ijk", type = "integer", min = 1, max = 10,
+                  required = true, help = "How many" } },
+      args = { { name = "input", type = "path", kind = "file" } },
+      run = function(opts) print(opts.ijk, opts.input) end },
+  },
+}
+return cli:main(arg)
+```
+
+A command has `flags`, and either `args` (its positional words) or
+`commands` (subcommands, nested as deep as the table goes). A flag with no
+`type` is a switch; `string`, `integer`, `number`, `boolean` and `path` take
+a value, and `min`, `max`, `choices`, `required`, `default` and `multiple`
+check or fill it. `inherit = true` keeps a flag typeable under the command's
+subcommands. `-h` and `--help` are reserved at every level and print help
+written from the table. A wrong command line prints one sentence naming the
+flag and exits with status 2.
+
+A `path` is checked through the host call `fs/stat`: `exists`, `kind`
+(`"file"` or `"dir"`), `not_kind`, `readable`, `writable`. A path the host
+refuses is reported as outside the program's grant, never as missing. Before
+that, every `path` is announced with `fs/claim` (`access = "readwrite"` when
+the spec says `writable`), which is where a host that grants by path can
+grant a path the person typed. The `diluvium` binary answers yes to all.
+
+`cli:main(arg)` parses, runs the chosen command's `run(opts)` and exits with
+what it returns. `cli:parse(arg)` answers `{opts, command, path}` or
+`nil, {code, text}` for a program that would rather decide itself.
+`xyz --argcli-completions bash` (or `zsh`, `fish`) prints the shell function
+that completes commands, flags, choices and paths. `examples/02-argcli` is a
+runnable one.
+
 ---
 
 ## 3. Queues

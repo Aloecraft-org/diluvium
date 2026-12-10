@@ -28,6 +28,16 @@ LUA_API void diluvium_openlibs (lua_State *L);
 
 
 /*
+** The source of 'argcli' (lib/argcli.lua), the command-line library, as
+** text: NUL-terminated, static, and '*len' bytes long when 'len' is given.
+** 'diluvium_openlibs' puts it in 'package.preload' where there is a
+** 'package'. This is for the host of a sealed instance, which answers
+** 'require' itself and needs the text to answer 'require("argcli")' with.
+*/
+LUA_API const char *diluvium_argcli_source (size_t *len);
+
+
+/*
 ** The whole library set an *instance* gets: the standard libraries, with
 ** 'debug' narrowed, and then Diluvium's own.
 **

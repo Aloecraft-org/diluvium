@@ -74,6 +74,36 @@ if made and made.status == 0 then
     os.remove(path("d"))
 end
 
+-- fs/stat: what a path is, without reading it
+host.fs.write(f, "12345")
+local st = host.call("fs/stat", { path = f })
+eq(st.exists, true, "fs/stat: a file exists")
+eq(st.kind, "file", "  and is a file")
+eq(st.size, 5, "  of its size")
+eq(st.readable, true, "  that this process may read")
+eq(st.writable, true, "  and write")
+st = host.call("fs/stat", { path = "." })
+eq(st.kind, "dir", "fs/stat: a directory is a dir")
+host.call("fs/remove", { path = f })
+st = host.call("fs/stat", { path = f })
+eq(st.exists, false, "fs/stat: an absent path is an answer, not an error")
+eq(st.kind, nil, "  with no kind")
+eq(st.writable, true, "  and writable where its directory takes a new file")
+st = host.call("fs/stat", { path = f .. "/under/a/file" })
+eq(st.exists, false, "fs/stat: nothing under a path that is not a directory")
+eq(st.writable, false, "  and nowhere to create it")
+eq(host.call("fs/stat", { path = "no-such-name-here" }).writable, true,
+   "fs/stat: a bare name would be created in the working directory")
+raises(function() host.call("fs/stat", {}) end, "args.path must be a string",
+       "fs/stat without a path says what it needs")
+
+-- fs/claim: nothing to grant here, so every well-formed claim is yes
+eq(host.call("fs/claim", { path = "anything" }), true, "fs/claim answers true")
+eq(host.call("fs/claim", { path = "x", access = "readwrite" }), true,
+   "fs/claim for writing answers true")
+raises(function() host.call("fs/claim", { path = "x", access = "all" }) end,
+       "args.access must be", "fs/claim refuses an access it does not know")
+
 -- ---- exec ------------------------------------------------------------
 
 local probe = host.exec.try_run({ "sh", "-c", "exit 0" })

@@ -63,6 +63,7 @@ static int lh_wall_ms (lua_State *L);
 static int lh_mono_ms (lua_State *L);
 static int lh_random (lua_State *L);
 static int lh_listdir (lua_State *L);
+static int lh_stat (lua_State *L);
 static int lh_exec (lua_State *L);
 static int lh_getenv (lua_State *L);
 static int lh_sql (lua_State *L);
@@ -72,6 +73,7 @@ static const luaL_Reg lh_prims[] = {
   {"mono_ms", lh_mono_ms},
   {"random", lh_random},
   {"listdir", lh_listdir},
+  {"stat", lh_stat},
   {"exec", lh_exec},
   {"getenv", lh_getenv},
   {"sql", lh_sql},
@@ -105,6 +107,8 @@ static const char LOCALHOST_SRC[] =
   "  [\"fs/write\"]           = \"fs_write\",\n"
   "  [\"fs/list\"]            = \"fs_list\",\n"
   "  [\"fs/remove\"]          = \"fs_remove\",\n"
+  "  [\"fs/claim\"]           = \"fs_claim\",\n"
+  "  [\"fs/stat\"]            = \"fs_stat\",\n"
   "  [\"exec/run\"]           = \"exec_run\",\n"
   "  [\"crypto/hash\"]        = \"crypto_hash\",\n"
   "  [\"crypto/random\"]      = \"crypto_random\",\n"
@@ -175,6 +179,28 @@ static const char LOCALHOST_SRC[] =
   "  local ok, why = os.remove(path)\n"
   "  if not ok then fail(\"%s\", why) end\n"
   "  return nil\n"
+  "end\n"
+  "\n"
+  "-- What a path is, without reading it: { exists, kind, size, readable,\n"
+  "-- writable }. A path that is not there is an answer, not an error, and\n"
+  "-- its 'writable' says whether it could be created.\n"
+  "function H.fs_stat(args)\n"
+  "  local path = field(args, \"path\", \"string\", \"fs/stat\")\n"
+  "  local st, why = prim.stat(path)\n"
+  "  if not st then fail(\"'%s': %s\", path, why) end\n"
+  "  return st\n"
+  "end\n"
+  "\n"
+  "-- A program saying which path it was handed and what it means to do\n"
+  "-- with it. A host that grants by path decides here; this one has the\n"
+  "-- rights a script has and nothing to grant, so the answer is yes.\n"
+  "function H.fs_claim(args)\n"
+  "  field(args, \"path\", \"string\", \"fs/claim\")\n"
+  "  local access = args.access or \"read\"\n"
+  "  if access ~= \"read\" and access ~= \"readwrite\" then\n"
+  "    fail(\"fs/claim: args.access must be \\\"read\\\" or \\\"readwrite\\\"\")\n"
+  "  end\n"
+  "  return true\n"
   "end\n"
   "\n"
   "function H.exec_run(args)\n"
@@ -418,6 +444,27 @@ _CRTIMP int __cdecl rand_s (unsigned int *r);
 #include <dirent.h>
 #endif
 
+/* stat and access, for 'fs/stat'. msvcrt spells access with an underscore
+   and takes the mode as a number; MSVC leaves the S_IS* tests out. */
+#include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#define lh_access(p,m)	_access(p, m)
+#define LH_R_OK		4
+#define LH_W_OK		2
+#define LH_WX_OK	2
+#else
+#include <unistd.h>
+#define lh_access(p,m)	access(p, m)
+#define LH_R_OK		R_OK
+#define LH_W_OK		W_OK
+#define LH_WX_OK	(W_OK | X_OK)  /* a new entry in a directory needs both */
+#endif
+#if !defined(S_ISDIR)
+#define S_ISDIR(m)	(((m) & _S_IFMT) == _S_IFDIR)
+#define S_ISREG(m)	(((m) & _S_IFMT) == _S_IFREG)
+#endif
+
 #if defined(LUA_USE_POSIX)
 #include <fcntl.h>
 #include <poll.h>
@@ -572,6 +619,72 @@ static int lh_listdir (lua_State *L) {
     lua_pop(L, 2);
   return 1;
 #endif
+}
+
+
+/*
+** stat(path) -> { exists, kind, size, readable, writable }, or fail and why.
+**
+** A path that is not there answers { exists = false }: that is a fact about
+** the path, and the caller asking "may I create this" needs it as one. Its
+** 'writable' then says whether the directory it would go in takes a new
+** entry. Anything else stat refuses (a directory on the way that may not be
+** searched) is the failure, in the system's words.
+**
+** 'readable' and 'writable' are access(2)'s answer, so they are what this
+** process may do, which is the question a program checking its arguments
+** has. For an existing directory 'writable' means an entry can be made in it.
+*/
+static int lh_stat (lua_State *L) {
+  size_t len;
+  const char *path = luaL_checklstring(L, 1, &len);
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    char *parent;
+    size_t n = len;
+    int creatable;
+    if (errno != ENOENT && errno != ENOTDIR) {
+      luaL_pushfail(L);
+      lua_pushstring(L, strerror(errno));
+      return 2;
+    }
+    /* the directory it would be made in: the path less its last name */
+    parent = (char *)lua_newuserdatauv(L, len + 2, 0);
+    memcpy(parent, path, len + 1);
+#if defined(_WIN32)
+#define lh_issep(c)	((c) == '/' || (c) == '\\')
+#else
+#define lh_issep(c)	((c) == '/')
+#endif
+    while (n > 1 && lh_issep(parent[n - 1])) n--;   /* trailing separators */
+    while (n > 0 && !lh_issep(parent[n - 1])) n--;  /* the last name */
+    if (n == 0) { parent[0] = '.'; n = 1; }         /* a bare name */
+    else while (n > 1 && lh_issep(parent[n - 1])) n--;
+    parent[n] = '\0';
+#undef lh_issep
+    creatable = stat(parent, &st) == 0 && S_ISDIR(st.st_mode) &&
+                lh_access(parent, LH_WX_OK) == 0;
+    lua_createtable(L, 0, 2);
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "exists");
+    lua_pushboolean(L, creatable);
+    lua_setfield(L, -2, "writable");
+    return 1;
+  }
+  lua_createtable(L, 0, 5);
+  lua_pushboolean(L, 1);
+  lua_setfield(L, -2, "exists");
+  lua_pushstring(L, S_ISDIR(st.st_mode) ? "dir" :
+                    S_ISREG(st.st_mode) ? "file" : "other");
+  lua_setfield(L, -2, "kind");
+  lua_pushinteger(L, (lua_Integer)st.st_size);
+  lua_setfield(L, -2, "size");
+  lua_pushboolean(L, lh_access(path, LH_R_OK) == 0);
+  lua_setfield(L, -2, "readable");
+  lua_pushboolean(L, lh_access(path,
+                    S_ISDIR(st.st_mode) ? LH_WX_OK : LH_W_OK) == 0);
+  lua_setfield(L, -2, "writable");
+  return 1;
 }
 
 

@@ -1,0 +1,26 @@
+-- A command line, described as a table:
+--   diluvium app.dlua
+--   diluvium app.dlua say --times 3 hi
+--   diluvium app.dlua --help
+-- example: omits the shebang; `#!/usr/bin/env diluvium` as the first line
+-- and `chmod +x` make this file the command itself.
+
+local argcli = require("argcli")
+
+local cli = argcli.command {
+  name = "greet", help = "Says hello",
+  flags = { { "-s", "--shout", inherit = true, help = "In capitals" } },
+  run = function(opts) print(opts.shout and "HELLO" or "hello") end,
+  commands = {
+    { name = "say", help = "Says a word, several times",
+      flags = { { "-n", "--times", type = "integer", min = 1, max = 5,
+                  default = 2, help = "How many times" } },
+      args = { { name = "word", help = "The word to say" } },
+      run = function(opts)
+        local word = opts.shout and opts.word:upper() or opts.word
+        print(word:rep(opts.times, " "))
+      end },
+  },
+}
+
+return cli:main(arg)
