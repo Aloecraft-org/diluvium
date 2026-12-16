@@ -62,6 +62,7 @@ local FILES_MARK = ":files"
 -- path is outside the program's grant (doc/Hostcall.md).
 local CLAIM_CALL = "fs/claim"
 local STAT_CALL = "fs/stat"
+local EXIT_CALL = "exit"
 local STATUS_DENIED = "denied"
 -- What a claim asks for: the second when the spec says `writable`.
 local ACCESS_READ, ACCESS_WRITE = "read", "readwrite"
@@ -218,15 +219,17 @@ function argcli.stat(path)
   return value
 end
 
--- Ends the program with `code` where the state can: plain diluvium has
--- os.exit. A sealed program has none and its host is told nothing by a
--- return value, so there success returns and anything else raises, which
--- is the one way such a program makes its host exit non-zero.
+-- Ends the program with `code`. Plain diluvium has os.exit. A sealed
+-- program has none, so its host is asked with the call `exit {code}`,
+-- which a host that answers it does not return from. Under a host that
+-- does not answer it, success returns and anything else raises: the one
+-- way left for such a program to make its host exit non-zero.
 function argcli.exit(code)
   local oslib = _ENV.os
   if type(oslib) == "table" and type(oslib.exit) == "function" then
     oslib.exit(code, true)
   end
+  ask_host(EXIT_CALL, { code = code })
   if code ~= EXIT_OK then error("exit status " .. tostring(code), 0) end
   return code
 end

@@ -231,14 +231,25 @@ raises(function()
 end, "'p' has no run function", "run without a handler says so")
 
 -- main ends the program through argcli.exit; a state with no os.exit
--- returns success and raises anything else
+-- asks its host with the call `exit`, and under a host that does not end
+-- it, returns success and raises anything else
 do
-    local real_os = os
+    local real_os, real_host = os, host
+    local asked = {}
     os = nil
+    host = { try = function(call, args)
+        asked[#asked + 1] = call .. " " .. tostring(args.code)
+        return nil, "denied", "no such call here"
+    end }
     eq(cli:main({ "both" }), 0, "main, sealed: success returns 0")
     raises(function() cli:main({ "both", "inner" }) end, "exit status 1",
            "main, sealed: a failure raises its status")
-    os = real_os
+    eq(table.concat(asked, ","), "exit 0,exit 1",
+       "main, sealed: the host is asked first, for success too")
+    host = nil
+    raises(function() cli:main({ "both", "inner" }) end, "exit status 1",
+           "main, sealed, no host library: a failure still raises")
+    os, host = real_os, real_host
     local seen
     local real_exit = argcli.exit
     argcli.exit = function(code) seen = code return code end

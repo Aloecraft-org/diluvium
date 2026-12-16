@@ -104,6 +104,16 @@ eq(host.call("fs/claim", { path = "x", access = "readwrite" }), true,
 raises(function() host.call("fs/claim", { path = "x", access = "all" }) end,
        "args.access must be", "fs/claim refuses an access it does not know")
 
+-- exit: a status a process cannot report is refused and the program
+-- runs on. The call that does end it is made in a child, below.
+for _, args in ipairs({ { code = 256 }, { code = -1 }, { code = 1.5 },
+                        { code = "2" }, {} }) do
+    local _, est, ewhy = host.try("exit", args)
+    eq(est, "error", "exit refuses a status it cannot report")
+    eq(ewhy, "exit takes {code}, a whole number from 0 to 255",
+       "  in the words drt uses")
+end
+
 -- ---- exec ------------------------------------------------------------
 
 local probe = host.exec.try_run({ "sh", "-c", "exit 0" })
@@ -225,6 +235,23 @@ do
     eq(st3, "error", "too few parameters are refused")
     raises(function() db.query("selec nothing") end, "would not prepare",
            "a statement that does not parse raises with SQLite's reason")
+    -- exit, in a child: the status is the process's and nothing after
+    -- the call runs. The interpreter is the lowest index of 'arg'.
+    local lowest = 0
+    while arg and arg[lowest - 1] do lowest = lowest - 1 end
+    if lowest < 0 then
+        local prog = path("exit.lua")
+        local f = assert(io.open(prog, "w"))
+        f:write("print('before') host.call('exit', { code = 3 }) ",
+                "print('after')\n")
+        f:close()
+        local ended = host.exec.run({ arg[lowest], prog })
+        eq(ended.status, 3, "exit: the status is the process's")
+        eq(ended.stdout, "before\n", "exit: nothing after the call runs")
+        os.remove(prog)
+    else
+        print("skipped: no interpreter name to run the exit child with")
+    end
     -- the same file another handle, and another process, can read
     eq(host.sql.open(path("kv.sqlite")).query("select v from kv where k = 'a'")
        .rows[1][1], "one", "a second open of the same name sees the data")
@@ -239,7 +266,7 @@ for _, e in ipairs(host.capabilities()) do
     ok(e.granted == true and e.kind == "builtin", e.name .. " is granted")
 end
 for _, name in ipairs({ "time", "fs", "exec", "crypto", "sql",
-                        "capabilities" }) do
+                        "capabilities", "exit" }) do
     ok(fams[name] ~= nil, "capabilities lists " .. name)
 end
 
