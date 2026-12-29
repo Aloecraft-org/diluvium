@@ -12,18 +12,33 @@ holds upstream Lua's own tags, so a bare `v5.4.7` is Lua's -- Diluvium's
 are the tags recorded here, and the Lua base each release embeds is the
 `Lua x.y.z` fact on its entry.
 
-## [0.17.5] - unreleased
+## [0.17.5] - 2026-12-29
 
 `v0.17.5` &middot; Lua 5.5.1 &middot; bytecode format `0x46`
 
+**`argcli`, a command-line library in plain dlua, is built into the
+binary.** `require("argcli")` turns a table into subcommands, typed
+and checked flags, `--help` at every level and tab completion, with
+nothing installed beside it. The `diluvium` binary answers the host
+calls it uses (`fs/stat`, `fs/claim`) and a new `exit {code}`, so a
+sealed program can end with a usage error and status 2.
+
 The REPL's banner names the Diluvium release, and Ctrl-C on an
 empty line says how to leave.
+
+### Added
+
+- `argcli`, a command-line library: `require("argcli")` turns a table into subcommands nested to any depth, short and long flags, typed values (`string`, `integer`, `number`, `boolean`, `path`) checked against `min`, `max`, `choices`, `required` and path conditions, `-h`/`--help` at every level, and tab completion for bash, zsh and fish (`--argcli-completions <shell>`). Written in Lua (`lib/argcli.lua`) and carried inside the binary, so nothing is installed beside it. `diluvium_argcli_source()` hands the text to a host that answers `require` for a sealed instance. `examples/02-argcli` runs it.
+- The `diluvium` binary answers the host call `fs/stat`: `{exists, kind, size, readable, writable}` for a path, without reading it. A path that is not there is an answer, and its `writable` says whether it could be created. It also answers `fs/claim` (`{path, access}`), which `argcli` sends for every path argument so that a host granting by path can grant what was typed; the binary has nothing to grant and answers yes.
+- The call `exit {code}`, as in `host.call("exit", {code = 2})`, ends a program with that exit status (0 to 255). The `diluvium` binary answers it; a code outside the range is answered `error` and the program runs on.
 
 ### Changed
 
 - The REPL opens with `Diluvium 0.17.5 (Lua 5.5.1) aloecraft.org (C) 2026` and `Type :h for help, Ctrl-D to exit.`, in place of `diluvium (lua) 5.5.1`, a second copyright line and `Show help: <:h+enter>`. `diluvium -v` and `luac -v` print the same first line. Lua.org's copyright stays in the binary's identification string. `_VERSION` is unchanged.
 - Ctrl-C on an empty REPL line prints `Use :q or Ctrl-D (i.e. EOF) to exit`. With text on the line it still only abandons the line.
 - A dev build ships `diluvium_linux_arm64_musl` and `diluvium_compiler_linux_arm64_musl` beside the x86_64 binaries, built and smoke-tested under QEMU as a release does, so a Raspberry Pi or an arm64 server can try one. armv7, macOS, Windows and wasm stay release-only (or a `full` dispatch).
+- A pull request records its change as one new `changelog.d/<name>.yaml` (section keys and bullets) instead of editing `CHANGELOG.yaml`. `render md --newest`, which a dev build's notes now use, includes them; `fold` moves them into the newest entry in the release-prep commit, and `release-check --publish` refuses while any are left. Two open PRs no longer conflict in `changelog.json`.
+- `argcli`'s `cli:main` asks the host to end the program with the call `exit` when the state has no `os.exit`, so a usage error in a sealed program can be exit status 2 and one sentence under a host that answers the call. Under a host that does not, it raises `exit status N` for a status other than zero, as before. A program whose `main` returned 0 and went on under such a host now ends at `main`, as it always has under the `diluvium` binary.
 
 ### Fixed
 
