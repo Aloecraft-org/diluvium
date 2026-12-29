@@ -857,6 +857,11 @@ raise is for the deadline or the output cap, either of which kills the
 child. Granting `exec` is leaving the sandbox (`doc/Capabilities.md` §5);
 the bounds are the deployment's, and they are the point.
 
+`host.call("exit", {code = 2})` ends the program there, with that exit
+status (a whole number from 0 to 255; anything else is an `error` and the
+program runs on). The `diluvium` binary answers it. A host that does not
+answers `denied`, and the program runs on.
+
 What answers is the deployment's business twice over: the connector must be
 wired in the `*.host.lua` (§7) *and* the program must hold the grant
 (`host:sql/*`, `host:time`, ...), or the reply is `denied` — never an exception
@@ -924,8 +929,11 @@ the spec says `writable`), which is where a host that grants by path can
 grant a path the person typed. The `diluvium` binary answers yes to all.
 
 `cli:main(arg)` parses, runs the chosen command's `run(opts)` and exits with
-what it returns. `cli:parse(arg)` answers `{opts, command, path}` or
-`nil, {code, text}` for a program that would rather decide itself.
+what it returns. A sealed program has no `os.exit`, so there `main` asks its
+host with the call `exit` (above); under a host that does not answer it, a
+status other than zero is raised as `exit status N`. `cli:parse(arg)`
+answers `{opts, command, path}` or `nil, {code, text}` for a program that
+would rather decide itself.
 `xyz --argcli-completions bash` (or `zsh`, `fish`) prints the shell function
 that completes commands, flags, choices and paths. `examples/02-argcli` is a
 runnable one.
