@@ -986,6 +986,8 @@ static void GCTM (lua_State *L) {
     L->allowhook = oldah;  /* restore hooks */
     g->gcstp = oldgcstp;  /* restore state */
     if (l_unlikely(status != LUA_OK)) {  /* error while running __gc? */
+      if (g->dvdoom)  /* Diluvium: the program must end */
+        luaD_throw(L, status);
       luaE_warnerror(L, "__gc");
       L->top.p--;  /* pops error object */
     }
