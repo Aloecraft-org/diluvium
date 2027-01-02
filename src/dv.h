@@ -527,7 +527,7 @@ dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
 ** worth of checks (DV_OVERDUE_TURNS in dv.c), and then the program is ended
 ** by an error no 'pcall' keeps, because on one thread nothing else can run
 ** until it is back. Memory a program allocates counts toward its turn too,
-** one check per KiB, so a turn spent copying large strings is not longer than
+** one check per KiB of any allocation of 64 KiB or more, so a turn spent copying large strings is not longer than
 ** one spent looping.
 **
 ** While an instance is between turns it is neither parked nor finished:
