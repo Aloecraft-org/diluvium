@@ -277,7 +277,7 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
     return;
   inst->insn_used += DV_HOOK_STEP;
   /*
-  ** A stop, then a turn, then the budget. Both of the first two leave by a
+  ** A stop, then the budget, then a turn. A stop and a turn leave by a
   ** yield, which no 'pcall' intercepts, and only on the program's own thread:
   ** a yield from inside a guest coroutine would be answered by the guest, as
   ** a value its own 'coroutine.resume' returned.
@@ -289,16 +289,6 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
     else
       luaL_error(L, "stopped by the host");  /* raised again at every check */
     return;
-  }
-  if (inst->turn_limit != 0) {
-    inst->turn_used += DV_HOOK_STEP;
-    if (inst->turn_used >= inst->turn_limit && L == inst->co
-        && lua_isyieldable(L)) {
-      inst->turn_used = 0;
-      inst->yielded = 1;
-      lua_yield(L, 0);
-      return;
-    }
   }
   if (inst->insn_limit != 0 && inst->insn_used >= inst->insn_limit) {
     inst->exceeded = 1;
@@ -335,6 +325,18 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
     */
     luaL_error(L, "instruction budget of %I exceeded",
                (lua_Integer)inst->insn_limit);
+  }
+  /* After the budget, so a budget that runs out on a turn's last check
+     trips there, as it does with no turns. */
+  if (inst->turn_limit != 0) {
+    inst->turn_used += DV_HOOK_STEP;
+    if (inst->turn_used >= inst->turn_limit && L == inst->co
+        && lua_isyieldable(L)) {
+      inst->turn_used = 0;
+      inst->yielded = 1;
+      lua_yield(L, 0);
+      return;
+    }
   }
 }
 
@@ -1086,6 +1088,12 @@ dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset) {
   clear_error(inst);
   inst->yielded = 0;
   inst->turn_used = 0;
+  /* Re-armed, not left as the yield left it: Lua sets the hook count to 1
+     when a count hook yields, so the next instruction would fire it again
+     and charge another DV_HOOK_STEP that was never run. Re-arming resets
+     the count, so a program's instruction count, and the point a budget
+     trips at, are the same with turns as without. */
+  lua_sethook(inst->co, dv_insn_hook, LUA_MASKCOUNT, DV_HOOK_STEP);
   status = lua_resume(inst->co, inst->L, 0, &nres);
   return settle(inst, status, nres, out_waitset);
 }

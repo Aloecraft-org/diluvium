@@ -2974,6 +2974,34 @@ static void a_turn_hands_a_loop_back_and_continues_it (void) {
 }
 
 
+static void turns_do_not_change_what_a_budget_counts (void) {
+  /* A budget trips at the same instruction with turns as without, so a
+     budgeted program's failure, and its traceback, do not depend on them. */
+  static const char *src =
+    "local n = 0\n"
+    "for i = 1, 100000 do n = n + 1 end\n"
+    "while true do n = n + 1 end\n";
+  uint64_t used[2] = {0, 0};
+  int k;
+  for (k = 0; k < 2; k++) {
+    dv_instance *inst = dv_new(NULL);
+    dv_waitset ws;
+    dv_status st;
+    if (inst == NULL) { ok(0, "an instance"); return; }
+    dv_set_budget(inst, 3000000, 0);
+    if (k == 1) dv_set_turn(inst, 250000);
+    dv_load(inst, (const uint8_t *)src, strlen(src), "=count");
+    memset(&ws, 0, sizeof(ws));
+    st = dv_run(inst, &ws);
+    while (st == DV_YIELDED) st = dv_continue(inst, &ws);
+    ok(st == DV_ERROR && dv_exceeded(inst), "the budget still ends the loop");
+    dv_usage(inst, &used[k], NULL);
+    dv_free(inst);
+  }
+  ok(used[0] == used[1], "and counts the same instructions with turns as without");
+}
+
+
 static void stop_between_turns_ends_a_loop_pcall_cannot_save (void) {
   static const char *src =
     "while true do pcall(function() while true do end end) end\n";
@@ -3068,6 +3096,7 @@ int main (void) {
   printf("\n=== budgets (9.4) ===\n");
   an_instruction_budget_aborts_a_runaway();
   a_turn_hands_a_loop_back_and_continues_it();
+  turns_do_not_change_what_a_budget_counts();
   stop_between_turns_ends_a_loop_pcall_cannot_save();
   stop_while_running_lands_in_the_hook();
   stop_before_a_resume();
