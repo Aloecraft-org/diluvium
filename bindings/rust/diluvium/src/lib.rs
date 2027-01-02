@@ -124,6 +124,9 @@ pub enum Step {
     Parked(Wait),
     /// Ran to completion.
     Done,
+    /// Used its turn ([`Config::turn`]): neither parked nor finished. Call
+    /// [`Instance::continue_turn`] to go on from the same instruction.
+    Yielded,
 }
 
 /// Everything that can go wrong.
@@ -149,6 +152,9 @@ pub enum Error {
     /// [`Error::Program`] on purpose -- a mismatch means "wrong place", not
     /// "corrupt", and a supervisor routes the two differently.
     SnapshotMismatch(String),
+    /// [`Instance::stop`] or a [`Stopper`] ended the program. The instance is
+    /// finished; drop it.
+    Stopped(String),
 }
 
 impl fmt::Display for Error {
@@ -165,6 +171,7 @@ impl fmt::Display for Error {
             Error::Busy(m) => write!(f, "{m}"),
             Error::Codec(m) => write!(f, "msgpack: {m}"),
             Error::SnapshotMismatch(m) => write!(f, "{m}"),
+            Error::Stopped(m) => write!(f, "{m}"),
         }
     }
 }
@@ -197,6 +204,7 @@ pub struct Config {
     unsafe_stdlib: bool,
     unsafe_debug: bool,
     budget: Option<(u64, u64)>,
+    turn: Option<u64>,
 }
 
 impl Default for Config {
@@ -208,6 +216,7 @@ impl Default for Config {
             unsafe_stdlib: false,
             unsafe_debug: false,
             budget: None,
+            turn: None,
         }
     }
 }
@@ -267,6 +276,16 @@ impl Config {
     /// restored instance has.
     pub fn budget(mut self, instructions: u64, memory_kb: u64) -> Self {
         self.budget = Some((instructions, memory_kb));
+        self
+    }
+
+    /// Hand control back every `checks` checks, as [`Step::Yielded`], so a
+    /// program in a loop that never waits cannot keep its host from
+    /// everything else. The VM checks at each loop back-jump and each call
+    /// to a Lua function; no hook runs between turns. Not a budget: nothing
+    /// ends. Applied at load and at restore, like [`Config::budget`].
+    pub fn turn(mut self, checks: u64) -> Self {
+        self.turn = Some(checks);
         self
     }
 
@@ -342,6 +361,10 @@ impl Config {
 /// One Diluvium program, with its own heap, queues and fate.
 pub struct Instance {
     raw: *mut sys::dv_instance,
+    /// Shared with every [`Stopper`]: the instance's address while it lives,
+    /// 0 once dropped. The lock is what makes a stop and a drop on two
+    /// threads safe; a stop is one store, so it is never held long.
+    stop_cell: Option<std::sync::Arc<std::sync::Mutex<usize>>>,
     /// `!Sync`: see the threading note in the crate docs.
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
@@ -403,10 +426,17 @@ impl Instance {
         }
         let mut inst = Instance {
             raw,
+            stop_cell: None,
             _not_sync: PhantomData,
         };
         if let Some((instructions, memory_kb)) = cfg.budget {
             inst.set_budget(instructions, memory_kb)?;
+        }
+        if let Some(instructions) = cfg.turn {
+            let st = unsafe { sys::dv_set_turn(inst.raw, instructions) };
+            if st != sys::DV_OK {
+                return Err(Error::Busy(inst.last_error()));
+            }
         }
         Ok(inst)
     }
@@ -542,6 +572,30 @@ impl Instance {
         self.settle_after_resume(st)
     }
 
+    /// Go on after [`Step::Yielded`], from the instruction the turn ended on.
+    pub fn continue_turn(&mut self) -> Result<Step, Error> {
+        let mut ws = sys::dv_waitset::default();
+        let st = unsafe { sys::dv_continue(self.raw, &mut ws) };
+        self.settle(st, ws)
+    }
+
+    /// Stop the program: its next run, resume or continue answers
+    /// [`Error::Stopped`]. From another thread, use a [`Stopper`].
+    pub fn stop(&mut self) {
+        unsafe { sys::dv_stop(self.raw) };
+    }
+
+    /// A handle that stops this program from any thread, even while it is
+    /// running on another one. It needs turns or a budget set to land on a
+    /// running program, because the count hook is what checks. Stopping
+    /// after the instance is dropped does nothing.
+    pub fn stopper(&mut self) -> Stopper {
+        let cell = self
+            .stop_cell
+            .get_or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(self.raw as usize)));
+        Stopper(std::sync::Arc::clone(cell))
+    }
+
     /// Answer a park by saying its timeout elapsed.
     pub fn resume_timeout(&mut self) -> Result<Step, Error> {
         let st = unsafe { sys::dv_resume(self.raw, 0) };
@@ -564,6 +618,8 @@ impl Instance {
         match st {
             sys::DV_DONE => Ok(Step::Done),
             sys::DV_IDLE => Ok(Step::Parked(Self::wait_from(ws))),
+            sys::DV_YIELDED => Ok(Step::Yielded),
+            sys::DV_STOPPED => Err(Error::Stopped(self.last_error())),
             sys::DV_BUSY => Err(Error::Busy(self.last_error())),
             _ => Err(Error::Program(self.last_error())),
         }
@@ -847,7 +903,31 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        if let Some(cell) = &self.stop_cell {
+            let mut at = cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *at = 0;
+        }
         unsafe { sys::dv_free(self.raw) };
+    }
+}
+
+/// Stops an [`Instance`]'s program from any thread. Cloneable; see
+/// [`Instance::stopper`].
+#[derive(Clone)]
+pub struct Stopper(std::sync::Arc<std::sync::Mutex<usize>>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        let at = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *at != 0 {
+            // The lock keeps the instance from being freed during the store.
+            unsafe { sys::dv_stop(*at as *mut sys::dv_instance) };
+        }
     }
 }
 

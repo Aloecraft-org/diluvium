@@ -47,11 +47,7 @@ use std::process::Command;
 /// produces different last digits on two targets that are both "correct".
 /// `-fno-builtin` keeps the compiler from substituting or constant-folding
 /// the libm calls the embedded libm exists to replace.
-const NUMERIC_FLAGS: [&str; 3] = [
-    "-ffp-contract=off",
-    "-fno-fast-math",
-    "-fno-builtin",
-];
+const NUMERIC_FLAGS: [&str; 3] = ["-ffp-contract=off", "-fno-fast-math", "-fno-builtin"];
 
 /// The fourth flag, which is probed rather than assumed.
 ///

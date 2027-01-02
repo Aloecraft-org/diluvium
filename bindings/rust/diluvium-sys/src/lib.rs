@@ -67,6 +67,8 @@ pub const DV_SNAPSHOT_MISMATCH: dv_status = 10;
 pub const DV_BUSY: dv_status = 11;
 pub const DV_BUFFER_TOO_SMALL: dv_status = 12;
 pub const DV_QUEUE_DROPPED: dv_status = 13;
+pub const DV_YIELDED: dv_status = 14;
+pub const DV_STOPPED: dv_status = 15;
 
 pub type dv_queue_id = u32;
 
@@ -222,6 +224,14 @@ extern "C" {
     /// has started. `instructions` is a VM instruction count, `memory_kb` a
     /// heap cap; 0 means no limit. The budget aborts, it does not schedule.
     pub fn dv_set_budget(inst: *mut dv_instance, instructions: u64, memory_kb: u64) -> dv_status;
+    /// Hand control back every `instructions` VM instructions (DV_YIELDED);
+    /// 0 is off. Set before `dv_run` or `dv_restore`, like a budget.
+    pub fn dv_set_turn(inst: *mut dv_instance, instructions: u64) -> dv_status;
+    /// Continue a program that returned DV_YIELDED.
+    pub fn dv_continue(inst: *mut dv_instance, out_waitset: *mut dv_waitset) -> dv_status;
+    /// Ask the program to stop. Safe from any thread while the instance is
+    /// alive; honoured at the next hook check or the next run/resume/continue.
+    pub fn dv_stop(inst: *mut dv_instance);
     /// What the instance has spent. `memory_kb` is the high-water mark. Either
     /// pointer may be NULL.
     pub fn dv_usage(

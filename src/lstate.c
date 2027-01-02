@@ -339,6 +339,13 @@ LUA_API int lua_closethread (lua_State *L, lua_State *from) {
 }
 
 
+/* Diluvium: with no host counting checks, a count that runs out starts
+   again. (See 'dvchecks' in lstate.h.) */
+static void dvcheck_none (lua_State *L) {
+  G(L)->dvchecks = MAX_LMEM;
+}
+
+
 LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud, unsigned seed) {
   int i;
   lua_State *L;
@@ -358,6 +365,11 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud, unsigned seed) {
   g->ud = ud;
   g->warnf = NULL;
   g->ud_warn = NULL;
+  g->dvchecks = MAX_LMEM;
+  g->dvcheckf = dvcheck_none;
+  g->dvcheckud = NULL;
+  g->dvturnfrom = NULL;
+  g->dvdoom = 0;
   g->seed = seed;
   g->gcstp = GCSTPGC;  /* no GC while building state */
   g->strt.size = g->strt.nuse = 0;

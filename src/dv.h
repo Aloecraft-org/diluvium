@@ -121,7 +121,10 @@ typedef enum dv_status {
   DV_SNAPSHOT_MISMATCH,
   DV_BUSY,
   DV_BUFFER_TOO_SMALL,
-  DV_QUEUE_DROPPED      /* accepted, and the oldest message was evicted */
+  DV_QUEUE_DROPPED,     /* accepted, and the oldest message was evicted */
+  DV_YIELDED,           /* the program used its turn ('dv_set_turn'); answer
+                           with 'dv_continue' */
+  DV_STOPPED            /* 'dv_stop' ended the program */
 } dv_status;
 
 /*
@@ -488,6 +491,10 @@ dv_status dv_endpoint_close (dv_instance *inst, dv_queue_id id);
 ** puts a Lua frame under the yield with CIST_HOOKYIELD set and 10.7 refuses to
 ** hibernate that. Budgeting by yielding would quietly cost hibernation.
 **
+** The first raise is an ordinary error, so a guest's 'pcall' can tidy up. A
+** program that catches it and runs on is ended at the next check by an error
+** that no 'pcall', 'xpcall', 'coroutine.resume' or finalizer keeps.
+**
 ** 'instructions' is a VM instruction count, 0 for no limit. 'memory_kb' caps the
 ** instance's heap, 0 for no limit; an allocation past it fails, which Lua reports
 ** as an ordinary out-of-memory error the program can even catch.
@@ -497,6 +504,59 @@ dv_status dv_endpoint_close (dv_instance *inst, dv_queue_id id);
 */
 dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
                          uint64_t memory_kb);
+
+/*
+** Turns: hand control back to the host every 'checks' checks, so one program
+** in a loop that never waits cannot keep its host from everything else. The
+** VM makes a check at each loop back-jump (a backward jump, a numeric 'for'
+** step, a generic 'for' step) and at each call to a Lua function, tail calls
+** included, so recursion with no loop is checked too. A check is a counter
+** going down; no hook runs between turns. 0, the default, is no turns. Set
+** before 'dv_run', like a budget.
+**
+** A turn is not a budget. Nothing ends when one runs out: 'dv_run',
+** 'dv_resume' or 'dv_continue' returns DV_YIELDED, and 'dv_continue' picks
+** the program up at the instruction it was on. It is a yield from a count
+** hook armed for that one instruction, so a guest's 'pcall' cannot catch
+** it, and a budget counts the same with turns as without. Inside a guest
+** coroutine the turn is handed up through each 'coroutine.resume' (or
+** function from 'coroutine.wrap') on the way, and the guest sees none of it.
+** It cannot happen where the code cannot yield: a loop inside a C call such
+** as a 'table.sort' comparator, a finalizer or a message handler, or inside a
+** coroutine resumed from one. Such a loop runs on for up to 100 more turns'
+** worth of checks (DV_OVERDUE_TURNS in dv.c), and then the program is ended
+** by an error no 'pcall' keeps, because on one thread nothing else can run
+** until it is back. Memory a program allocates counts toward its turn too,
+** one check per KiB of any allocation of 64 KiB or more, so a turn spent copying large strings is not longer than
+** one spent looping.
+**
+** While an instance is between turns it is neither parked nor finished:
+** 'dv_resume' and 'dv_snapshot' refuse it (a hook yield leaves CIST_HOOKYIELD
+** on the frame, which hibernation cannot carry).
+*/
+dv_status dv_set_turn (dv_instance *inst, uint64_t checks);
+
+/*
+** Continue a program that returned DV_YIELDED. Returns what 'dv_run' returns.
+*/
+dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset);
+
+/*
+** Ask the program to stop. Safe from any thread, at any time, including while
+** another thread is inside 'dv_run', 'dv_resume' or 'dv_continue' on this
+** instance; the caller keeps the instance alive until that call returns.
+**
+** A running program stops at its next instruction on its own thread (the
+** call arms a hook for one instruction; with a budget set, the budget's hook
+** reads the stop within 1000 instructions instead). Inside a guest coroutine
+** it is read when a turn runs out, and handed up as a turn is. It stops by
+** a yield where the code can yield, which a 'pcall' cannot catch, and
+** otherwise by an error that no 'pcall', 'xpcall', 'coroutine.resume' or
+** finalizer keeps. The call it is in returns DV_STOPPED. A program that is not running
+** returns DV_STOPPED from its next 'dv_run', 'dv_resume' or 'dv_continue'.
+** A stopped instance is finished; all that is left to do is 'dv_free'.
+*/
+void dv_stop (dv_instance *inst);
 
 /*
 ** What the instance has spent. Either pointer may be NULL.
