@@ -2976,29 +2976,44 @@ static void a_turn_hands_a_loop_back_and_continues_it (void) {
 
 static void turns_do_not_change_what_a_budget_counts (void) {
   /* A budget trips at the same instruction with turns as without, so a
-     budgeted program's failure, and its traceback, do not depend on them. */
+     budgeted program's failure, and its traceback, do not depend on them.
+     The loop body spans lines, so the traceback's line shows where it
+     tripped; a count off by even one instruction per turn moves it. */
   static const char *src =
-    "local n = 0\n"
-    "for i = 1, 100000 do n = n + 1 end\n"
-    "while true do n = n + 1 end\n";
-  uint64_t used[2] = {0, 0};
-  int k;
-  for (k = 0; k < 2; k++) {
+    "local acc = 0\n"
+    "for i = 1, 400000 do\n"
+    "  acc = (acc * 31 + i) % 1000003\n"
+    "  if i % 7 == 0 then\n"
+    "    acc = acc + 1\n"
+    "  end\n"
+    "end\n";
+  static const uint64_t turns[] = {0, 3, 7, 1000, 50000};
+  char first[512] = "";
+  int same = 1, tripped = 1;
+  size_t k;
+  for (k = 0; k < sizeof(turns) / sizeof(turns[0]); k++) {
     dv_instance *inst = dv_new(NULL);
     dv_waitset ws;
     dv_status st;
+    const char *err;
     if (inst == NULL) { ok(0, "an instance"); return; }
-    dv_set_budget(inst, 3000000, 0);
-    if (k == 1) dv_set_turn(inst, 250000);
+    dv_set_budget(inst, 1000000, 0);
+    if (turns[k] != 0) dv_set_turn(inst, turns[k]);
     dv_load(inst, (const uint8_t *)src, strlen(src), "=count");
     memset(&ws, 0, sizeof(ws));
     st = dv_run(inst, &ws);
     while (st == DV_YIELDED) st = dv_continue(inst, &ws);
-    ok(st == DV_ERROR && dv_exceeded(inst), "the budget still ends the loop");
-    dv_usage(inst, &used[k], NULL);
+    tripped = tripped && st == DV_ERROR && dv_exceeded(inst);
+    err = dv_last_error(inst);
+    if (k == 0) snprintf(first, sizeof(first), "%s", err ? err : "");
+    else if (err == NULL || strcmp(err, first) != 0) {
+      same = 0;
+      printf("      (turns %llu: %s)\n", (unsigned long long)turns[k], err ? err : "");
+    }
     dv_free(inst);
   }
-  ok(used[0] == used[1], "and counts the same instructions with turns as without");
+  ok(tripped, "the budget still ends the loop");
+  ok(same, "and trips at the same place with turns as without");
 }
 
 

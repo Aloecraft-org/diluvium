@@ -1173,14 +1173,11 @@ dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset) {
   }
   clear_error(inst);
   inst->yielded = 0;
-  /* Re-armed, not left as the yield left it: Lua sets the hook count to 1
-     when a count hook yields, so the next instruction would fire it again
-     and charge another DV_HOOK_STEP that was never run. Re-arming resets
-     the count, so a program's instruction count, and the point a budget
-     trips at, are the same with turns as without. With no budget the turn
-     hook stays as it is, armed for the one instruction it needs. */
-  if (inst->insn_limit != 0)
-    lua_sethook(inst->co, dv_insn_hook, LUA_MASKCOUNT, DV_HOOK_STEP);
+  /* The hook is left as the yield left it. Lua sets its count to 1, so the
+     instruction the program stopped on starts a new count window when it
+     runs, and the budget trips at the same instruction with turns as
+     without. Re-arming it here instead lost an instruction on some yields
+     and charged one twice on others. */
   status = lua_resume(inst->co, inst->L, 0, &nres);
   return settle(inst, status, nres, out_waitset);
 }
