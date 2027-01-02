@@ -83,7 +83,7 @@ fn typed_messages_round_trip_through_a_parked_program() {
     for n in 1..=3u32 {
         let wait = match &step {
             Step::Parked(w) => w.clone(),
-            Step::Done => panic!("finished too early"),
+            Step::Done | Step::Yielded => panic!("finished too early"),
         };
         assert_eq!(wait.ids(), &[inbox], "it is waiting on its inbox");
         assert!(!wait.is_waiting_for_space());
@@ -200,7 +200,7 @@ fn the_host_owns_the_clock() {
     let step = inst.run().unwrap();
     match step {
         Step::Parked(w) => assert_eq!(w.timeout(), Some(std::time::Duration::from_millis(5000))),
-        Step::Done => panic!("expected a park"),
+        Step::Done | Step::Yielded => panic!("expected a park"),
     }
     let started = std::time::Instant::now();
     assert!(matches!(inst.resume_timeout().unwrap(), Step::Done));
@@ -226,7 +226,7 @@ fn a_park_for_space_asks_to_be_drained() {
     let step = inst.run().unwrap();
     let wait = match step {
         Step::Parked(w) => w,
-        Step::Done => panic!("expected a park"),
+        Step::Done | Step::Yielded => panic!("expected a park"),
     };
     assert!(
         wait.is_waiting_for_space(),
@@ -239,11 +239,8 @@ fn a_park_for_space_asks_to_be_drained() {
 
 #[test]
 fn running_a_parked_program_is_refused() {
-    let mut inst = Instance::from_source(
-        "local q = queue.lookup('inbox') queue.wait({q})",
-        "parked",
-    )
-    .unwrap();
+    let mut inst =
+        Instance::from_source("local q = queue.lookup('inbox') queue.wait({q})", "parked").unwrap();
     assert!(matches!(inst.run().unwrap(), Step::Parked(_)));
     match inst.run() {
         Err(Error::Busy(_)) => {}
@@ -317,7 +314,10 @@ fn unsafe_stdlib_puts_the_libraries_back() {
     // The escape hatch, and it is the only way a Rust host gets `os` at all.
     let mut inst = diluvium::Config::new()
         .unsafe_stdlib(true)
-        .load_source("assert(os.execute and io.popen and package.loadlib) return 1", "legacy")
+        .load_source(
+            "assert(os.execute and io.popen and package.loadlib) return 1",
+            "legacy",
+        )
         .unwrap();
     assert!(matches!(inst.run().unwrap(), Step::Done));
 }
@@ -357,14 +357,16 @@ fn a_sealed_instance_still_has_the_language_and_its_queues() {
 fn the_debug_library_is_narrowed_unless_a_host_asks() {
     // Narrowed by default: the forgery route of audit finding 6 is shut.
     let mut inst =
-        Instance::from_source("assert(not pcall(debug.getregistry)) return 1", "narrow")
-            .unwrap();
+        Instance::from_source("assert(not pcall(debug.getregistry)) return 1", "narrow").unwrap();
     assert!(matches!(inst.run().unwrap(), Step::Done));
 
     // And a host that wants it back can say so, which is profile A.
     let mut open = diluvium::Config::new()
         .unsafe_debug(true)
-        .load_source("assert(type(debug.getregistry()) == 'table') return 1", "wide")
+        .load_source(
+            "assert(type(debug.getregistry()) == 'table') return 1",
+            "wide",
+        )
         .unwrap();
     assert!(matches!(open.run().unwrap(), Step::Done));
 }
@@ -383,4 +385,40 @@ fn text_only_still_works_through_config() {
         .text_only(true)
         .load_bytecode(&dumped, "=binary");
     assert!(err.is_err(), "text_only must refuse a binary chunk");
+}
+
+#[test]
+fn a_turn_hands_a_loop_back() {
+    let src = "local n = 0 for i = 1, 2000000 do n = n + 1 end";
+    let mut inst = Config::default()
+        .turn(100_000)
+        .load_source(src, "=turns")
+        .unwrap();
+    let mut turns = 0;
+    let mut step = inst.run().unwrap();
+    while matches!(step, Step::Yielded) {
+        turns += 1;
+        step = inst.continue_turn().unwrap();
+    }
+    assert!(turns > 5, "handed back {turns} times");
+    assert!(matches!(step, Step::Done));
+}
+
+#[test]
+fn a_stopper_on_another_thread_ends_a_loop_pcall_cannot_save() {
+    let src = "while true do pcall(function() while true do end end) end";
+    let mut inst = Config::default()
+        .turn(1 << 50)
+        .load_source(src, "=stopper")
+        .unwrap();
+    let stopper = inst.stopper();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stopper.stop();
+    });
+    assert!(matches!(inst.run(), Err(Error::Stopped(_))));
+    t.join().unwrap();
+    let late = inst.stopper();
+    drop(inst);
+    late.stop(); // after the drop: does nothing, and must not crash
 }

@@ -121,7 +121,10 @@ typedef enum dv_status {
   DV_SNAPSHOT_MISMATCH,
   DV_BUSY,
   DV_BUFFER_TOO_SMALL,
-  DV_QUEUE_DROPPED      /* accepted, and the oldest message was evicted */
+  DV_QUEUE_DROPPED,     /* accepted, and the oldest message was evicted */
+  DV_YIELDED,           /* the program used its turn ('dv_set_turn'); answer
+                           with 'dv_continue' */
+  DV_STOPPED            /* 'dv_stop' ended the program */
 } dv_status;
 
 /*
@@ -497,6 +500,46 @@ dv_status dv_endpoint_close (dv_instance *inst, dv_queue_id id);
 */
 dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
                          uint64_t memory_kb);
+
+/*
+** Turns: hand control back to the host every 'instructions' VM instructions,
+** so one program in a loop that never waits cannot keep its host from
+** everything else. 0, the default, is no turns. Set before 'dv_run', like a
+** budget.
+**
+** A turn is not a budget. Nothing ends when one runs out: 'dv_run',
+** 'dv_resume' or 'dv_continue' returns DV_YIELDED, and 'dv_continue' picks
+** the program up at the instruction it was on. It is a yield from the count
+** hook, so a guest's 'pcall' cannot catch it. It only happens on the
+** program's own thread and where that thread can yield: a loop entirely
+** inside a guest coroutine, or inside a C call such as a 'table.sort'
+** comparator, runs on until it is back on the program's thread.
+**
+** While an instance is between turns it is neither parked nor finished:
+** 'dv_resume' and 'dv_snapshot' refuse it (a hook yield leaves CIST_HOOKYIELD
+** on the frame, which hibernation cannot carry).
+*/
+dv_status dv_set_turn (dv_instance *inst, uint64_t instructions);
+
+/*
+** Continue a program that returned DV_YIELDED. Returns what 'dv_run' returns.
+*/
+dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset);
+
+/*
+** Ask the program to stop. Safe from any thread, at any time, including while
+** another thread is inside 'dv_run', 'dv_resume' or 'dv_continue' on this
+** instance; the caller keeps the instance alive until that call returns.
+**
+** A running program stops at its next count-hook check, which needs a budget
+** or turns to be set: the hook is what checks. It stops by a yield where the
+** thread can yield, which a 'pcall' cannot catch, and otherwise by an error
+** that is raised again at every check until the program is back where it
+** can. The call it is in returns DV_STOPPED. A program that is not running
+** returns DV_STOPPED from its next 'dv_run', 'dv_resume' or 'dv_continue'.
+** A stopped instance is finished; all that is left to do is 'dv_free'.
+*/
+void dv_stop (dv_instance *inst);
 
 /*
 ** What the instance has spent. Either pointer may be NULL.

@@ -2943,6 +2943,96 @@ static void the_fast_tier_flag_reaches_the_host (void) {
 #endif
 
 
+/* ======================================================================
+** Turns and stop (dv_set_turn, dv_continue, dv_stop)
+** ====================================================================== */
+
+static void a_turn_hands_a_loop_back_and_continues_it (void) {
+  /* The loop sits inside a pcall: a turn is a yield, which pcall does not
+     catch, and the program still gets its answer at the end. */
+  static const char *src =
+    "local n = 0\n"
+    "pcall(function() for i = 1, 3000000 do n = n + 1 end end)\n"
+    "return n\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  int turns = 0;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  ok(dv_set_turn(inst, 100000) == DV_OK, "turns are set");
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=turns");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED && turns < 10000) {
+    turns++;
+    st = dv_continue(inst, &ws);
+  }
+  ok(turns > 10, "a long loop is handed back many times");
+  ok(st == DV_DONE, "and still runs to completion");
+  ok(dv_resume(inst, 0) == DV_DONE, "a finished program stays finished");
+  dv_free(inst);
+}
+
+
+static void stop_between_turns_ends_a_loop_pcall_cannot_save (void) {
+  static const char *src =
+    "while true do pcall(function() while true do end end) end\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 100000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=stop-between");
+  memset(&ws, 0, sizeof(ws));
+  ok(dv_run(inst, &ws) == DV_YIELDED, "a loop that never waits yields its turn");
+  ok(dv_resume(inst, 0) == DV_BUSY, "dv_resume refuses a program between turns");
+  dv_stop(inst);
+  ok(dv_continue(inst, &ws) == DV_STOPPED, "a stop between turns ends it");
+  ok(dv_continue(inst, &ws) == DV_STOPPED, "and it stays stopped");
+  dv_free(inst);
+}
+
+
+static void stop_mid_run (void *ud, dv_queue_id id) {
+  (void)id;
+  dv_stop((dv_instance *)ud);  /* what another thread would do */
+}
+
+static void stop_while_running_lands_in_the_hook (void) {
+  /* The stop arrives while dv_run is executing the loop, the way one from
+     another thread does. The turn is too long to ever run out, so only the
+     stop check can end it. */
+  static const char *src =
+    "local out = queue.declare('out', {capacity = 4, exported = true})\n"
+    "queue.push(out, 1)\n"
+    "while true do pcall(function() while true do end end) end\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, (uint64_t)1 << 50);
+  dv_set_notify(inst, stop_mid_run, inst);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=stop-mid-run");
+  memset(&ws, 0, sizeof(ws));
+  ok(dv_run(inst, &ws) == DV_STOPPED, "a stop set mid-run ends a loop inside pcall");
+  dv_free(inst);
+}
+
+
+static void stop_before_a_resume (void) {
+  static const char *src =
+    "local q = queue.declare('q', {capacity = 4})\n"
+    "queue.wait({q})\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=stop-parked");
+  memset(&ws, 0, sizeof(ws));
+  ok(dv_run(inst, &ws) == DV_IDLE, "a parked program");
+  dv_stop(inst);
+  ok(dv_resume(inst, 0) == DV_STOPPED, "a stop on a parked program lands at its resume");
+  dv_free(inst);
+}
+
+
 int main (void) {
   printf("=== dv ABI contract ===\n");
   layout();
@@ -2977,6 +3067,10 @@ int main (void) {
 
   printf("\n=== budgets (9.4) ===\n");
   an_instruction_budget_aborts_a_runaway();
+  a_turn_hands_a_loop_back_and_continues_it();
+  stop_between_turns_ends_a_loop_pcall_cannot_save();
+  stop_while_running_lands_in_the_hook();
+  stop_before_a_resume();
   a_budget_survives_a_guest_pcall();
   usage_keeps_counting_past_the_budget();
   a_budget_does_not_disturb_a_program_inside_it();

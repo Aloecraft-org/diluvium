@@ -15,6 +15,7 @@
 
 #include "lprefix.h"
 
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -56,6 +57,13 @@ struct dv_instance {
   uint64_t mem_used;
   uint64_t mem_peak;
   int exceeded;
+  /* Turns and stop (dv_set_turn, dv_stop). 'stop' is written from any thread;
+     sig_atomic_t for the reason Lua's own hookmask is. */
+  uint64_t turn_limit;
+  uint64_t turn_used;
+  int yielded;                 /* between turns: answer with dv_continue */
+  volatile sig_atomic_t stop;
+  int stopped;
   /* Numeric bounds (Plan-2026-09 3.1). Stored here, enforced by the kernels
      when they land; 'max_elements' 0 means no limit. */
   uint64_t numeric_max_elements;
@@ -268,6 +276,30 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
   if (inst == NULL)
     return;
   inst->insn_used += DV_HOOK_STEP;
+  /*
+  ** A stop, then a turn, then the budget. Both of the first two leave by a
+  ** yield, which no 'pcall' intercepts, and only on the program's own thread:
+  ** a yield from inside a guest coroutine would be answered by the guest, as
+  ** a value its own 'coroutine.resume' returned.
+  */
+  if (inst->stop) {
+    inst->stopped = 1;
+    if (L == inst->co && lua_isyieldable(L))
+      lua_yield(L, 0);
+    else
+      luaL_error(L, "stopped by the host");  /* raised again at every check */
+    return;
+  }
+  if (inst->turn_limit != 0) {
+    inst->turn_used += DV_HOOK_STEP;
+    if (inst->turn_used >= inst->turn_limit && L == inst->co
+        && lua_isyieldable(L)) {
+      inst->turn_used = 0;
+      inst->yielded = 1;
+      lua_yield(L, 0);
+      return;
+    }
+  }
   if (inst->insn_limit != 0 && inst->insn_used >= inst->insn_limit) {
     inst->exceeded = 1;
     /*
@@ -319,6 +351,38 @@ dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
   inst->insn_limit = instructions;
   inst->mem_limit = memory_kb * 1024u;
   return DV_OK;
+}
+
+
+dv_status dv_set_turn (dv_instance *inst, uint64_t instructions) {
+  if (inst == NULL)
+    return DV_ERROR;
+  if (inst->started) {
+    set_error(inst, "dv_set_turn: the instance is already running; set turns "
+                    "before dv_run, as a budget is");
+    return DV_BUSY;
+  }
+  inst->turn_limit = instructions;
+  return DV_OK;
+}
+
+
+void dv_stop (dv_instance *inst) {
+  if (inst != NULL)
+    inst->stop = 1;
+}
+
+
+/* Whether 'dv_stop' has ended the program before it could run again. */
+static int stopped_before (dv_instance *inst) {
+  if (!inst->stop)
+    return 0;
+  inst->stopped = 1;
+  inst->finished = 1;
+  inst->parked = 0;
+  inst->yielded = 0;
+  set_error(inst, "stopped by the host");
+  return 1;
 }
 
 
@@ -969,6 +1033,19 @@ static dv_status settle (dv_instance *inst, int status, int nres,
     lua_settop(inst->co, 0);
     return DV_DONE;
   }
+  if (status == LUA_YIELD && inst->stopped) {
+    inst->finished = 1;
+    inst->parked = 0;
+    inst->yielded = 0;
+    set_error(inst, "stopped by the host");
+    return DV_STOPPED;
+  }
+  if (status == LUA_YIELD && inst->yielded) {
+    /* A turn ran out: not a park, and the stack holds nothing of the
+       program's to read. */
+    inst->parked = 0;
+    return DV_YIELDED;
+  }
   if (status == LUA_YIELD) {
     if (!diluvium_queue_waitset(inst->co, nres, &inst->ws)) {
       /* Not a wait-set. A host cannot know what an ordinary top-level
@@ -989,7 +1066,28 @@ static dv_status settle (dv_instance *inst, int status, int nres,
   inst->parked = 0;
   set_error_from(inst, inst->co);
   lua_settop(inst->co, 0);
-  return DV_ERROR;
+  /* A stop that had to be raised rather than yielded still ends as a stop. */
+  return inst->stopped ? DV_STOPPED : DV_ERROR;
+}
+
+
+dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset) {
+  int status, nres;
+  if (inst == NULL)
+    return DV_ERROR;
+  if (inst->finished)
+    return inst->stopped ? DV_STOPPED : DV_DONE;
+  if (stopped_before(inst))
+    return DV_STOPPED;
+  if (!inst->yielded) {
+    set_error(inst, "dv_continue: the program did not yield a turn");
+    return DV_BUSY;
+  }
+  clear_error(inst);
+  inst->yielded = 0;
+  inst->turn_used = 0;
+  status = lua_resume(inst->co, inst->L, 0, &nres);
+  return settle(inst, status, nres, out_waitset);
 }
 
 
@@ -998,7 +1096,9 @@ dv_status dv_run (dv_instance *inst, dv_waitset *out_waitset) {
   if (inst == NULL)
     return DV_ERROR;
   if (inst->finished)
-    return DV_DONE;
+    return inst->stopped ? DV_STOPPED : DV_DONE;
+  if (stopped_before(inst))
+    return DV_STOPPED;
   if (inst->parked) {
     /* The program is waiting to be told what happened. Running it again would
        mean answering on the host's behalf, which is exactly the decision this
@@ -1019,7 +1119,7 @@ dv_status dv_run (dv_instance *inst, dv_waitset *out_waitset) {
     set_error(inst, "dv_run: cannot grow the thread's stack");
     return DV_ERROR;
   }
-  if (inst->insn_limit != 0) {
+  if (inst->insn_limit != 0 || inst->turn_limit != 0) {
     /* Armed on the thread, not on the main state: the program runs there, and
        'diluvium_task_sethook' exists because a hook set on one does not follow
        the other. */
@@ -1030,6 +1130,7 @@ dv_status dv_run (dv_instance *inst, dv_waitset *out_waitset) {
   lua_rawgeti(inst->L, LUA_REGISTRYINDEX, inst->chunk_ref);
   lua_xmove(inst->L, inst->co, 1);
   inst->started = 1;
+  inst->turn_used = 0;
   status = lua_resume(inst->co, inst->L, 2, &nres);
   return settle(inst, status, nres, out_waitset);
 }
@@ -1061,11 +1162,17 @@ dv_status dv_resume (dv_instance *inst, dv_queue_id fired) {
   if (inst == NULL)
     return DV_ERROR;
   if (inst->finished)
-    return DV_DONE;
+    return inst->stopped ? DV_STOPPED : DV_DONE;
+  if (stopped_before(inst))
+    return DV_STOPPED;
   if (!inst->parked) {
-    set_error(inst, "dv_resume: the program is not parked");
+    set_error(inst, inst->yielded
+                    ? "dv_resume: the program yielded a turn; answer it with "
+                      "dv_continue"
+                    : "dv_resume: the program is not parked");
     return DV_BUSY;
   }
+  inst->turn_used = 0;
   /*
   ** The host names a handle; the runtime works out what that means. A host
   ** should not have to model the difference between "a message arrived" and
@@ -1248,7 +1355,7 @@ dv_status dv_restore (dv_instance *inst, const char *host,
   ** this function marks it started, so set-budget-then-restore is the only
   ** order a host can write, and 'insn_limit' is already right here.
   */
-  if (inst->insn_limit != 0)
+  if (inst->insn_limit != 0 || inst->turn_limit != 0)
     lua_sethook(inst->co, dv_insn_hook, LUA_MASKCOUNT, DV_HOOK_STEP);
   inst->started = 1;
   inst->finished = 0;
