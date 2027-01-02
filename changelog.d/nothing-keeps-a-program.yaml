@@ -1,4 +1,0 @@
-fixed:
-  - "A program can no longer keep its host from running by catching the error that ends it. A budget error caught with `pcall` and looped on used to raise forever inside one turn; now the program gets the first error, and the next one ends it, and no `pcall`, `xpcall`, `coroutine.resume` or finalizer keeps that one. A stop inside code that cannot yield ends the program the same way."
-  - "A loop in code that cannot yield (an `xpcall` message handler, a `__gc` finalizer, a `table.sort` or `string.gsub` callback, or a coroutine resumed from one) used to freeze a host that drives programs by turns. After 100 turns past a due turn, the program is now ended with an error saying so."
-  - "Memory a program allocates now counts toward its turn, one check per KiB for allocations of 64 KiB or more, so a loop that copies large strings hands back about as often as one that only loops."
