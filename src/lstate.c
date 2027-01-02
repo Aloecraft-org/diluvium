@@ -369,6 +369,7 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud, unsigned seed) {
   g->dvcheckf = dvcheck_none;
   g->dvcheckud = NULL;
   g->dvturnfrom = NULL;
+  g->dvdoom = 0;
   g->seed = seed;
   g->gcstp = GCSTPGC;  /* no GC while building state */
   g->strt.size = g->strt.nuse = 0;

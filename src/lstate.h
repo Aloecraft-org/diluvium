@@ -382,6 +382,11 @@ typedef struct global_State {
      and the function 'coroutine.wrap' makes see it and yield their own
      thread in turn, so the hand-back reaches the host (lcorolib.c). */
   lua_State *dvturnfrom;
+  /* Diluvium: the program must end. While set, no 'pcall', 'xpcall',
+     'coroutine.resume' or finalizer keeps an error: each raises it again,
+     so it reaches the host. Set by dv.c for a stop, a budget already
+     caught once, or a loop that cannot hand back its turn. */
+  lu_byte dvdoom;
   LX mainth;  /* main thread of this state */
 } global_State;
 
@@ -392,10 +397,12 @@ typedef struct global_State {
    coroutine's resumer could not yield. An address no thread can have. */
 #define luaE_dvturnfail(g)	((lua_State *)&(g)->dvturnfrom)
 
-/* Diluvium: one check (see 'dvchecks' in global_State). */
+/* Diluvium: one check (see 'dvchecks' in global_State). The callback is
+   host code, called as a hook is: unlocked, and free to raise. */
 #define luaE_dvcheck(L)  \
 	{ global_State *g_ = G(L); \
-	  if (l_unlikely(--g_->dvchecks <= 0)) g_->dvcheckf(L); }
+	  if (l_unlikely(--g_->dvchecks <= 0)) \
+	    { lua_unlock(L); g_->dvcheckf(L); lua_lock(L); } }
 #define mainthread(G)	(&(G)->mainth.l)
 
 /*

@@ -61,6 +61,8 @@ static int auxresume (lua_State *L, lua_State *co, int narg) {
   }
   else {
     lua_xmove(co, L, 1);  /* move error message */
+    if (G(L)->dvdoom)  /* Diluvium: the program must end */
+      lua_error(L);
     return -1;  /* error flag */
   }
 }

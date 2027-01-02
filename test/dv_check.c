@@ -3180,6 +3180,68 @@ static void a_program_that_took_turns_can_still_hibernate (void) {
 }
 
 
+/* Runs 'src' with turns of 'turn' checks and an optional instruction
+   budget; returns the final status and how many turns it took. */
+static dv_status run_turns (const char *src, uint64_t turn, uint64_t budget,
+                            int *turns, dv_instance **keep) {
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  *turns = 0;
+  if (inst == NULL) return DV_ERROR;
+  dv_set_turn(inst, turn);
+  if (budget != 0) dv_set_budget(inst, budget, 0);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=freeze");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED && *turns < 100000) { (*turns)++; st = dv_continue(inst, &ws); }
+  if (keep != NULL) *keep = inst; else dv_free(inst);
+  return st;
+}
+
+
+static void nothing_keeps_a_program_from_handing_back (void) {
+  static const char *cannot_yield[] = {
+    "xpcall(error, function() while true do end end)\n",
+    "setmetatable({}, {__gc = function()\n"
+    "  while true do pcall(function() while true do end end) end\n"
+    "end})\ncollectgarbage()\n",
+    "table.sort({3, 2, 1}, function(a, b) while true do end end)\n",
+    "string.gsub('a', 'a', function() while true do end end)\n",
+    "table.sort({3, 2, 1}, function(a, b)\n"
+    "  coroutine.wrap(function() while true do end end)()\n"
+    "end)\n",
+  };
+  size_t k;
+  int turns, ended = 1;
+  dv_instance *inst;
+  /* A budget caught in a loop used to raise forever inside one turn. */
+  ok(run_turns("while true do pcall(function() while true do end end) end\n",
+               100000, 2000000, &turns, &inst) == DV_ERROR && dv_exceeded(inst),
+     "a budget error caught in a loop still ends the program");
+  dv_free(inst);
+  /* A turn counts what is allocated, not only loop jumps and calls. */
+  run_turns("for i = 1, 1000 do local s = string.rep('x', 1 << 20) end\n",
+            100000, 0, &turns, NULL);
+  ok(turns >= 5, "allocating a gigabyte takes several turns, not one");
+  /* Code that cannot yield cannot hand back; after DV_OVERDUE_TURNS the
+     program ends, and no pcall on the way keeps it. */
+  for (k = 0; k < sizeof(cannot_yield) / sizeof(cannot_yield[0]); k++) {
+    dv_status st = run_turns(cannot_yield[k], 1000, 0, &turns, NULL);
+    if (st != DV_ERROR) {
+      ended = 0;
+      printf("      (case %u: %s)\n", (unsigned)k, dv_status_name(st));
+    }
+  }
+  ok(ended, "a loop in a handler, finalizer, callback or coroutine inside one ends");
+  ok(run_turns("local t = {}\n"
+               "for i = 1, 100000 do t[i] = (i * 7919) % 100000 end\n"
+               "table.sort(t, function(a, b) return a < b end)\n",
+               100000, 0, &turns, NULL) == DV_DONE,
+     "a large sort with a comparator still finishes");
+}
+
+
 int main (void) {
   printf("=== dv ABI contract ===\n");
   layout();
@@ -3222,6 +3284,7 @@ int main (void) {
   checks_catch_recursion_tail_calls_and_iterators();
   a_program_that_took_turns_can_still_hibernate();
   a_coroutine_keeps_its_values_across_turns();
+  nothing_keeps_a_program_from_handing_back();
   a_budget_survives_a_guest_pcall();
   usage_keeps_counting_past_the_budget();
   a_budget_does_not_disturb_a_program_inside_it();
