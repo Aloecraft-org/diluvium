@@ -15,10 +15,12 @@
 
 #include "lprefix.h"
 
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lua.h"
+#include "lstate.h"
 
 #include "lauxlib.h"
 #include "lualib.h"
@@ -56,6 +58,15 @@ struct dv_instance {
   uint64_t mem_used;
   uint64_t mem_peak;
   int exceeded;
+  /* Turns and stop (dv_set_turn, dv_stop). 'stop' is written from any thread;
+     sig_atomic_t for the reason Lua's own hookmask is. */
+  uint64_t turn_limit;         /* checks per turn (loop back-jumps and calls) */
+  int turn_due;                /* a turn ran out; hand back at the next chance */
+  uint64_t overdue;            /* checks since a due turn could not be taken */
+  int insn_tripped;            /* the instruction budget has raised once */
+  int yielded;                 /* between turns: answer with dv_continue */
+  volatile sig_atomic_t stop;
+  int stopped;
   /* Numeric bounds (Plan-2026-09 3.1). Stored here, enforced by the kernels
      when they land; 'max_elements' 0 means no limit. */
   uint64_t numeric_max_elements;
@@ -122,6 +133,8 @@ const char *dv_status_name (dv_status s) {
     case DV_BUSY: return "DV_BUSY";
     case DV_BUFFER_TOO_SMALL: return "DV_BUFFER_TOO_SMALL";
     case DV_QUEUE_DROPPED: return "DV_QUEUE_DROPPED";
+    case DV_YIELDED: return "DV_YIELDED";
+    case DV_STOPPED: return "DV_STOPPED";
   }
   return "DV_UNKNOWN_STATUS";
 }
@@ -193,6 +206,30 @@ static int dv_msghandler (lua_State *L) {
 
 /* -------------------------------------------------------------- lifecycle -- */
 
+
+/* Allocated bytes that count as one check, so a turn spent copying large
+   strings or tables ends about as soon as one spent looping. */
+#define DV_CHECK_BYTES_SHIFT	10
+
+/* The smallest allocation that counts toward a turn at all. */
+#define DV_CHECK_BIG	((size_t)1 << 16)
+
+/* A big allocation counts toward the turn (see 'dvchecks' in lstate.h), so
+   a turn spent copying large strings or tables ends about as soon as one
+   spent looping. At zero the next check calls 'dv_check'; nothing is done
+   from here. Small allocations do not count: they are too cheap to matter,
+   and out of the allocator's hot path. */
+static void charge_big (dv_instance *inst, uint64_t bytes) {
+  global_State *g;
+  if (inst == NULL || inst->L == NULL)
+    return;
+  g = G(inst->L);
+  g->dvchecks -= (l_mem)(bytes >> DV_CHECK_BYTES_SHIFT);
+  if (g->dvchecks <= 0)
+    g->dvchecks = 1;
+}
+
+
 /*
 ** The counting allocator. 9.4 lists "the allocator, already pluggable" as the
 ** memory mechanism, and this is that: refusing an allocation past the limit is
@@ -229,6 +266,8 @@ static void *dv_alloc (void *ud, void *ptr, size_t osize, size_t nsize) {
     }
     return NULL;
   }
+  if (l_unlikely(nsize > old && nsize - old >= DV_CHECK_BIG))
+    charge_big(inst, nsize - old);
   if (inst != NULL && inst->mem_limit != 0) {
     uint64_t after = inst->mem_used - old + (uint64_t)nsize;
     if (after > inst->mem_limit) {
@@ -253,6 +292,45 @@ static void *dv_alloc (void *ud, void *ptr, size_t osize, size_t nsize) {
 /* How many VM instructions between hook calls. */
 #define DV_HOOK_STEP	1000
 
+/* Checks between tries while a stop or a turn is due but cannot be taken
+   yet: inside a guest coroutine, a finalizer, or a C call that cannot
+   yield, such as a 'table.sort' comparator. */
+#define DV_CHECK_RETRY	1024
+
+/* Turns a program may run past a due turn, in code that cannot yield (a
+   finalizer, an error handler, a C callback such as a 'table.sort'
+   comparator), before it is ended. Such code cannot hand control back, so
+   on one thread nothing else runs while it loops; this bounds that. */
+#define DV_OVERDUE_TURNS	100
+
+/*
+** Leave by a yield for a stop or a due turn, from a hook. On the program's
+** own thread the host's resume returns. Inside a guest coroutine the yield
+** is marked in 'dvturnfrom', and 'coroutine.resume' and the functions
+** 'coroutine.wrap' makes hand it on up, thread by thread, until the host's
+** resume returns (lcorolib.c). Returns 0, without yielding, when this
+** thread cannot yield, or when the last hand-back from here could not get
+** out because a resumer on the way could not yield.
+*/
+static int leave (lua_State *L, dv_instance *inst) {
+  global_State *g = G(L);
+  if (g->dvturnfrom == luaE_dvturnfail(g)) {
+    g->dvturnfrom = NULL;
+    return 0;
+  }
+  if (!lua_isyieldable(L))
+    return 0;
+  if (inst->stop)
+    inst->stopped = 1;
+  if (L != inst->co)
+    g->dvturnfrom = L;  /* the turn is still due until the host has it */
+  else if (!inst->stop)
+    inst->yielded = 1;
+  lua_yield(L, 0);
+  return 1;
+}
+
+
 /*
 ** The instruction hook. Raises, never yields -- 9.4 says abort rather than
 ** schedule, and the reason is 10.7: a yield from a hook leaves CIST_HOOKYIELD on
@@ -268,8 +346,28 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
   if (inst == NULL)
     return;
   inst->insn_used += DV_HOOK_STEP;
+  /*
+  ** A stop, then the budget, then a turn. A stop and a turn leave by a
+  ** yield, which no 'pcall' intercepts ('leave' above).
+  */
+  if (inst->stop) {
+    inst->stopped = 1;
+    if (!leave(L, inst)) {
+      G(L)->dvdoom = 1;  /* no pcall keeps it (lstate.h) */
+      luaL_error(L, "stopped by the host");
+    }
+    return;
+  }
   if (inst->insn_limit != 0 && inst->insn_used >= inst->insn_limit) {
     inst->exceeded = 1;
+    /* The first raise is an ordinary error, so a guest's 'pcall' can still
+       tidy up. If the program caught it and ran on, the next one ends it:
+       no 'pcall' keeps it (see 'dvdoom' in lstate.h). Before this a
+       program that caught it in a loop raised forever, inside one turn,
+       and on one thread nothing else ever ran again. */
+    if (inst->insn_tripped)
+      G(L)->dvdoom = 1;
+    inst->insn_tripped = 1;
     /*
     ** The hook stays armed, and that is the whole point of this branch.
     **
@@ -304,6 +402,93 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
     luaL_error(L, "instruction budget of %I exceeded",
                (lua_Integer)inst->insn_limit);
   }
+  /* After the budget, so a budget that runs out on a turn's last check
+     trips there, as it does with no turns. 'dv_check' set 'turn_due'; it
+     left this hook to act on it because this hook was already armed. */
+  if (inst->turn_due)
+    (void)leave(L, inst);
+}
+
+
+/*
+** The turn hook, armed for one instruction by 'dv_check' below and by
+** nothing else, so a program with turns and no budget runs with no hook
+** at all between checks. It leaves by a yield for a stop or a turn, and
+** stays armed across that yield: Lua clears the frame's CIST_HOOKYIELD
+** mark (which blocks a snapshot) only in a hook's path, and a resumed
+** program goes down that path once, then this disarms it.
+*/
+static void dv_turn_hook (lua_State *L, lua_Debug *ar) {
+  dv_instance *inst = (dv_instance *)G(L)->dvcheckud;
+  (void)ar;
+  if ((inst->stop || inst->turn_due) && leave(L, inst))
+    return;
+  lua_sethook(L, NULL, 0, 0);
+  if (inst->stop) {
+    inst->stopped = 1;
+    G(L)->dvdoom = 1;  /* no pcall keeps it (lstate.h) */
+    luaL_error(L, "stopped by the host");
+  }
+}
+
+
+/*
+** Called by the VM when the check countdown runs out (lstate.h,
+** 'luaE_dvcheck'): every 'turn_limit' loop back-jumps and calls. It only
+** decides; the hook it arms for one instruction does the leaving, because
+** a yield is only safe from a hook. A stop is read here too, so a kill
+** costs nothing until a turn runs out.
+*/
+static void dv_check (lua_State *L) {
+  global_State *g = G(L);
+  dv_instance *inst = (dv_instance *)g->dvcheckud;
+  if (inst->turn_limit != 0) {
+    if (inst->turn_due)
+      inst->overdue += DV_CHECK_RETRY;  /* due since the last try */
+    inst->turn_due = 1;
+  }
+  if (!inst->stop && !inst->turn_due) {
+    g->dvchecks = MAX_LMEM;
+    return;
+  }
+  g->dvchecks = (l_mem)DV_CHECK_RETRY;  /* the hook sets a full turn */
+  /* Ended from here, where a hook cannot do it: no hook runs inside a
+     finalizer, and code that cannot yield cannot hand back at all. */
+  if (inst->stop && !L->allowhook) {
+    inst->stopped = 1;
+    g->dvdoom = 1;
+    luaL_error(L, "stopped by the host");
+  }
+  if (inst->turn_limit != 0
+      && inst->overdue >= (uint64_t)DV_OVERDUE_TURNS * inst->turn_limit) {
+    g->dvdoom = 1;
+    luaL_error(L, "ran %d turns past a due turn in code that cannot hand "
+                  "it back (a finalizer, an error handler or a C callback)",
+               DV_OVERDUE_TURNS);
+  }
+  if (!inst->stop && !lua_isyieldable(L))
+    return;  /* a turn waits for a point that can yield */
+  if (lua_gethook(L) == dv_insn_hook)
+    return;  /* the budget's hook is armed and acts within DV_HOOK_STEP */
+  if (!L->allowhook)
+    return;  /* inside a finalizer: no hook would run */
+  lua_sethook(L, dv_turn_hook, LUA_MASKCOUNT, 1);
+}
+
+
+/* Before the program first runs, and again on a restored instance. */
+static void arm_checks (dv_instance *inst) {
+  if (inst->insn_limit != 0)
+    /* Armed on the thread, not on the main state: the program runs there,
+       and 'diluvium_task_sethook' exists because a hook set on one does
+       not follow the other. */
+    lua_sethook(inst->co, dv_insn_hook, LUA_MASKCOUNT, DV_HOOK_STEP);
+  {
+    global_State *g = G(inst->L);
+    g->dvcheckud = inst;
+    g->dvcheckf = dv_check;
+    g->dvchecks = (inst->turn_limit != 0) ? (l_mem)inst->turn_limit : MAX_LMEM;
+  }
 }
 
 
@@ -319,6 +504,48 @@ dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
   inst->insn_limit = instructions;
   inst->mem_limit = memory_kb * 1024u;
   return DV_OK;
+}
+
+
+dv_status dv_set_turn (dv_instance *inst, uint64_t checks) {
+  if (inst == NULL)
+    return DV_ERROR;
+  if (inst->started) {
+    set_error(inst, "dv_set_turn: the instance is already running; set turns "
+                    "before dv_run, as a budget is");
+    return DV_BUSY;
+  }
+  inst->turn_limit = checks;
+  return DV_OK;
+}
+
+
+void dv_stop (dv_instance *inst) {
+  if (inst == NULL)
+    return;
+  inst->stop = 1;
+  /* A stop from another thread should not wait for a turn to run out, so
+     arm the turn hook on the program's thread now. 'lua_sethook' is the
+     one Lua call made to be called asynchronously; it is how lua.c's own
+     Ctrl-C stops a running script. With a budget, its hook is armed
+     already and reads 'stop' within DV_HOOK_STEP instructions, and
+     replacing it would break the count. */
+  if (inst->started && !inst->finished && inst->co != NULL
+      && inst->insn_limit == 0)
+    lua_sethook(inst->co, dv_turn_hook, LUA_MASKCOUNT, 1);
+}
+
+
+/* Whether 'dv_stop' has ended the program before it could run again. */
+static int stopped_before (dv_instance *inst) {
+  if (!inst->stop)
+    return 0;
+  inst->stopped = 1;
+  inst->finished = 1;
+  inst->parked = 0;
+  inst->yielded = 0;
+  set_error(inst, "stopped by the host");
+  return 1;
 }
 
 
@@ -393,6 +620,14 @@ LUA_API void diluvium_budget_charge (lua_State *L, void *cookie,
   inst->insn_used += n;
   if (inst->insn_limit != 0 && inst->insn_used >= inst->insn_limit) {
     inst->exceeded = 1;
+    /* The first raise is an ordinary error, so a guest's 'pcall' can still
+       tidy up. If the program caught it and ran on, the next one ends it:
+       no 'pcall' keeps it (see 'dvdoom' in lstate.h). Before this a
+       program that caught it in a loop raised forever, inside one turn,
+       and on one thread nothing else ever ran again. */
+    if (inst->insn_tripped)
+      G(L)->dvdoom = 1;
+    inst->insn_tripped = 1;
     /* The same error the instruction hook raises, for the same reason and
        catchable in the same way; see 'dv_insn_hook' above. */
     luaL_error(L, "instruction budget of %I exceeded",
@@ -963,11 +1198,39 @@ static void export_waitset (const diluvium_waitset *ws, dv_waitset *out);
 /* Turn what 'lua_resume' said into what the host is told. */
 static dv_status settle (dv_instance *inst, int status, int nres,
                          dv_waitset *out) {
+  /* Whatever happened, the program is out of the VM: an end no 'pcall'
+     kept is over, and a park hands back as well as a turn does. */
+  G(inst->L)->dvdoom = 0;
+  if (status == LUA_YIELD && G(inst->L)->dvturnfrom == inst->co) {
+    /* Handed up from a guest coroutine by lcorolib.c: a turn or a stop. */
+    G(inst->L)->dvturnfrom = NULL;
+    if (!inst->stopped)
+      inst->yielded = 1;
+  }
+  if (status == LUA_YIELD && inst->turn_limit != 0) {
+    /* A turn handed back, or a park: either way the host has control. */
+    inst->turn_due = 0;
+    inst->overdue = 0;
+    G(inst->L)->dvchecks = (l_mem)inst->turn_limit;
+  }
   if (status == LUA_OK) {
     inst->finished = 1;
     inst->parked = 0;
     lua_settop(inst->co, 0);
     return DV_DONE;
+  }
+  if (status == LUA_YIELD && inst->stopped) {
+    inst->finished = 1;
+    inst->parked = 0;
+    inst->yielded = 0;
+    set_error(inst, "stopped by the host");
+    return DV_STOPPED;
+  }
+  if (status == LUA_YIELD && inst->yielded) {
+    /* A turn ran out: not a park, and the stack holds nothing of the
+       program's to read. */
+    inst->parked = 0;
+    return DV_YIELDED;
   }
   if (status == LUA_YIELD) {
     if (!diluvium_queue_waitset(inst->co, nres, &inst->ws)) {
@@ -989,7 +1252,32 @@ static dv_status settle (dv_instance *inst, int status, int nres,
   inst->parked = 0;
   set_error_from(inst, inst->co);
   lua_settop(inst->co, 0);
-  return DV_ERROR;
+  /* A stop that had to be raised rather than yielded still ends as a stop. */
+  return inst->stopped ? DV_STOPPED : DV_ERROR;
+}
+
+
+dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset) {
+  int status, nres;
+  if (inst == NULL)
+    return DV_ERROR;
+  if (inst->finished)
+    return inst->stopped ? DV_STOPPED : DV_DONE;
+  if (stopped_before(inst))
+    return DV_STOPPED;
+  if (!inst->yielded) {
+    set_error(inst, "dv_continue: the program did not yield a turn");
+    return DV_BUSY;
+  }
+  clear_error(inst);
+  inst->yielded = 0;
+  /* The hook is left as the yield left it. Lua sets its count to 1, so the
+     instruction the program stopped on starts a new count window when it
+     runs, and the budget trips at the same instruction with turns as
+     without. Re-arming it here instead lost an instruction on some yields
+     and charged one twice on others. */
+  status = lua_resume(inst->co, inst->L, 0, &nres);
+  return settle(inst, status, nres, out_waitset);
 }
 
 
@@ -998,7 +1286,9 @@ dv_status dv_run (dv_instance *inst, dv_waitset *out_waitset) {
   if (inst == NULL)
     return DV_ERROR;
   if (inst->finished)
-    return DV_DONE;
+    return inst->stopped ? DV_STOPPED : DV_DONE;
+  if (stopped_before(inst))
+    return DV_STOPPED;
   if (inst->parked) {
     /* The program is waiting to be told what happened. Running it again would
        mean answering on the host's behalf, which is exactly the decision this
@@ -1019,12 +1309,7 @@ dv_status dv_run (dv_instance *inst, dv_waitset *out_waitset) {
     set_error(inst, "dv_run: cannot grow the thread's stack");
     return DV_ERROR;
   }
-  if (inst->insn_limit != 0) {
-    /* Armed on the thread, not on the main state: the program runs there, and
-       'diluvium_task_sethook' exists because a hook set on one does not follow
-       the other. */
-    lua_sethook(inst->co, dv_insn_hook, LUA_MASKCOUNT, DV_HOOK_STEP);
-  }
+  arm_checks(inst);
   diluvium_task_pushbody(inst->co);
   lua_pushcfunction(inst->co, dv_msghandler);
   lua_rawgeti(inst->L, LUA_REGISTRYINDEX, inst->chunk_ref);
@@ -1061,9 +1346,14 @@ dv_status dv_resume (dv_instance *inst, dv_queue_id fired) {
   if (inst == NULL)
     return DV_ERROR;
   if (inst->finished)
-    return DV_DONE;
+    return inst->stopped ? DV_STOPPED : DV_DONE;
+  if (stopped_before(inst))
+    return DV_STOPPED;
   if (!inst->parked) {
-    set_error(inst, "dv_resume: the program is not parked");
+    set_error(inst, inst->yielded
+                    ? "dv_resume: the program yielded a turn; answer it with "
+                      "dv_continue"
+                    : "dv_resume: the program is not parked");
     return DV_BUSY;
   }
   /*
@@ -1248,8 +1538,7 @@ dv_status dv_restore (dv_instance *inst, const char *host,
   ** this function marks it started, so set-budget-then-restore is the only
   ** order a host can write, and 'insn_limit' is already right here.
   */
-  if (inst->insn_limit != 0)
-    lua_sethook(inst->co, dv_insn_hook, LUA_MASKCOUNT, DV_HOOK_STEP);
+  arm_checks(inst);
   inst->started = 1;
   inst->finished = 0;
   inst->parked = 1;

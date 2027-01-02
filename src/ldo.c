@@ -694,6 +694,7 @@ int luaD_pretailcall (lua_State *L, CallInfo *ci, StkId func,
       ci->u.l.savedpc = p->code;  /* starting point */
       ci->callstatus |= CIST_TAIL;
       L->top.p = func + narg1;  /* set top */
+      luaE_dvcheck(L);  /* Diluvium: a tail call is a check too */
       return -1;
     }
     default: {  /* not a function */
@@ -737,6 +738,7 @@ CallInfo *luaD_precall (lua_State *L, StkId func, int nresults) {
       for (; narg < nfixparams; narg++)
         setnilvalue2s(L->top.p++);  /* complete missing arguments */
       lua_assert(ci->top.p <= L->stack_last.p);
+      luaE_dvcheck(L);  /* Diluvium: a call, so recursion is checked */
       return ci;
     }
     default: {  /* not a function */
@@ -956,7 +958,8 @@ static void resume (lua_State *L, void *ud) {
 */
 static TStatus precover (lua_State *L, TStatus status) {
   CallInfo *ci;
-  while (errorstatus(status) && (ci = findpcall(L)) != NULL) {
+  while (errorstatus(status) && !G(L)->dvdoom &&  /* Diluvium: must end */
+         (ci = findpcall(L)) != NULL) {
     L->ci = ci;  /* go down to recovery functions */
     setcistrecst(ci, status);  /* status to finish 'pcall' */
     status = luaD_rawrunprotected(L, unroll, NULL);

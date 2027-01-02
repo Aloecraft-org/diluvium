@@ -17,6 +17,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "llimits.h"
+#include "lstate.h"
 
 
 static lua_State *getco (lua_State *L) {
@@ -38,6 +39,17 @@ static int auxresume (lua_State *L, lua_State *co, int narg) {
   }
   lua_xmove(L, co, narg);
   status = lua_resume(co, L, narg, &nres);
+  /* Diluvium: a hand-back from inside 'co' (see 'dvturnfrom' in lstate.h).
+     Passed up as -2 where this thread can yield too; otherwise 'co' goes
+     on, told that it could not get out. */
+  while (status == LUA_YIELD && nres == 0 && G(L)->dvturnfrom == co) {
+    if (lua_isyieldable(L)) {
+      G(L)->dvturnfrom = L;
+      return -2;
+    }
+    G(L)->dvturnfrom = luaE_dvturnfail(G(L));
+    status = lua_resume(co, L, 0, &nres);
+  }
   if (l_likely(status == LUA_OK || status == LUA_YIELD)) {
     if (l_unlikely(!lua_checkstack(L, nres + 1))) {
       lua_pop(co, nres);  /* remove results anyway */
@@ -49,15 +61,18 @@ static int auxresume (lua_State *L, lua_State *co, int narg) {
   }
   else {
     lua_xmove(co, L, 1);  /* move error message */
+    if (G(L)->dvdoom)  /* Diluvium: the program must end */
+      lua_error(L);
     return -1;  /* error flag */
   }
 }
 
 
-static int luaB_coresume (lua_State *L) {
-  lua_State *co = getco(L);
-  int r;
-  r = auxresume(L, co, lua_gettop(L) - 1);
+static int coresume_k (lua_State *L, int status, lua_KContext ctx);
+
+static int finishresume (lua_State *L, int r) {
+  if (r == -2)  /* Diluvium: hand the turn on; go on in 'coresume_k' */
+    return lua_yieldk(L, 0, 0, coresume_k);
   if (l_unlikely(r < 0)) {
     lua_pushboolean(L, 0);
     lua_insert(L, -2);
@@ -71,9 +86,24 @@ static int luaB_coresume (lua_State *L) {
 }
 
 
-static int luaB_auxwrap (lua_State *L) {
-  lua_State *co = lua_tothread(L, lua_upvalueindex(1));
-  int r = auxresume(L, co, lua_gettop(L));
+static int luaB_coresume (lua_State *L) {
+  lua_State *co = getco(L);
+  return finishresume(L, auxresume(L, co, lua_gettop(L) - 1));
+}
+
+
+/* Diluvium: back from a handed-on turn; resume 'co' where it stopped. */
+static int coresume_k (lua_State *L, int status, lua_KContext ctx) {
+  (void)status; (void)ctx;
+  return finishresume(L, auxresume(L, lua_tothread(L, 1), 0));
+}
+
+
+static int auxwrap_k (lua_State *L, int status, lua_KContext ctx);
+
+static int finishwrap (lua_State *L, lua_State *co, int r) {
+  if (r == -2)  /* Diluvium: hand the turn on; go on in 'auxwrap_k' */
+    return lua_yieldk(L, 0, 0, auxwrap_k);
   if (l_unlikely(r < 0)) {  /* error? */
     int stat = lua_status(co);
     if (stat != LUA_OK && stat != LUA_YIELD) {  /* error in the coroutine? */
@@ -90,6 +120,20 @@ static int luaB_auxwrap (lua_State *L) {
     return lua_error(L);  /* propagate error */
   }
   return r;
+}
+
+
+static int luaB_auxwrap (lua_State *L) {
+  lua_State *co = lua_tothread(L, lua_upvalueindex(1));
+  return finishwrap(L, co, auxresume(L, co, lua_gettop(L)));
+}
+
+
+/* Diluvium: back from a handed-on turn; resume 'co' where it stopped. */
+static int auxwrap_k (lua_State *L, int status, lua_KContext ctx) {
+  lua_State *co = lua_tothread(L, lua_upvalueindex(1));
+  (void)status; (void)ctx;
+  return finishwrap(L, co, auxresume(L, co, 0));
 }
 
 

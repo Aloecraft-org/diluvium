@@ -370,11 +370,39 @@ typedef struct global_State {
   TString *strcache[STRCACHE_N][STRCACHE_M];  /* cache for strings in API */
   lua_WarnFunction warnf;  /* warning function */
   void *ud_warn;         /* auxiliary data to 'warnf' */
+  /* Diluvium: checks. 'dvchecks' counts down at each loop back-jump and
+     each call to a Lua function; at zero the VM calls 'dvcheckf', which
+     resets it. That is how a host takes back a program that never waits
+     without a hook on every instruction. See 'luaE_dvcheck' below. */
+  l_mem dvchecks;
+  void (*dvcheckf) (lua_State *L);
+  void *dvcheckud;
+  /* Diluvium: the coroutine whose last yield was a turn or a stop handed
+     back from a hook, not a guest's own 'coroutine.yield'. 'coroutine.resume'
+     and the function 'coroutine.wrap' makes see it and yield their own
+     thread in turn, so the hand-back reaches the host (lcorolib.c). */
+  lua_State *dvturnfrom;
+  /* Diluvium: the program must end. While set, no 'pcall', 'xpcall',
+     'coroutine.resume' or finalizer keeps an error: each raises it again,
+     so it reaches the host. Set by dv.c for a stop, a budget already
+     caught once, or a loop that cannot hand back its turn. */
+  lu_byte dvdoom;
   LX mainth;  /* main thread of this state */
 } global_State;
 
 
 #define G(L)	(L->l_G)
+
+/* Diluvium: 'dvturnfrom' when a hand-back could not get out, because the
+   coroutine's resumer could not yield. An address no thread can have. */
+#define luaE_dvturnfail(g)	((lua_State *)&(g)->dvturnfrom)
+
+/* Diluvium: one check (see 'dvchecks' in global_State). The callback is
+   host code, called as a hook is: unlocked, and free to raise. */
+#define luaE_dvcheck(L)  \
+	{ global_State *g_ = G(L); \
+	  if (l_unlikely(--g_->dvchecks <= 0)) \
+	    { lua_unlock(L); g_->dvcheckf(L); lua_lock(L); } }
 #define mainthread(G)	(&(G)->mainth.l)
 
 /*

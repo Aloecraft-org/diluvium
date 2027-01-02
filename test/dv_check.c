@@ -2943,6 +2943,305 @@ static void the_fast_tier_flag_reaches_the_host (void) {
 #endif
 
 
+/* ======================================================================
+** Turns and stop (dv_set_turn, dv_continue, dv_stop)
+** ====================================================================== */
+
+static void a_turn_hands_a_loop_back_and_continues_it (void) {
+  /* The loop sits inside a pcall: a turn is a yield, which pcall does not
+     catch, and the program still gets its answer at the end. */
+  static const char *src =
+    "local n = 0\n"
+    "pcall(function() for i = 1, 3000000 do n = n + 1 end end)\n"
+    "return n\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  int turns = 0;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  ok(dv_set_turn(inst, 100000) == DV_OK, "turns are set");
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=turns");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED && turns < 10000) {
+    turns++;
+    st = dv_continue(inst, &ws);
+  }
+  ok(turns > 10, "a long loop is handed back many times");
+  ok(st == DV_DONE, "and still runs to completion");
+  ok(dv_resume(inst, 0) == DV_DONE, "a finished program stays finished");
+  dv_free(inst);
+}
+
+
+static void turns_do_not_change_what_a_budget_counts (void) {
+  /* A budget trips at the same instruction with turns as without, so a
+     budgeted program's failure, and its traceback, do not depend on them.
+     The loop body spans lines, so the traceback's line shows where it
+     tripped; a count off by even one instruction per turn moves it. */
+  static const char *src =
+    "local acc = 0\n"
+    "for i = 1, 400000 do\n"
+    "  acc = (acc * 31 + i) % 1000003\n"
+    "  if i % 7 == 0 then\n"
+    "    acc = acc + 1\n"
+    "  end\n"
+    "end\n";
+  static const uint64_t turns[] = {0, 3, 7, 1000, 50000};
+  char first[512] = "";
+  int same = 1, tripped = 1;
+  size_t k;
+  for (k = 0; k < sizeof(turns) / sizeof(turns[0]); k++) {
+    dv_instance *inst = dv_new(NULL);
+    dv_waitset ws;
+    dv_status st;
+    const char *err;
+    if (inst == NULL) { ok(0, "an instance"); return; }
+    dv_set_budget(inst, 1000000, 0);
+    if (turns[k] != 0) dv_set_turn(inst, turns[k]);
+    dv_load(inst, (const uint8_t *)src, strlen(src), "=count");
+    memset(&ws, 0, sizeof(ws));
+    st = dv_run(inst, &ws);
+    while (st == DV_YIELDED) st = dv_continue(inst, &ws);
+    tripped = tripped && st == DV_ERROR && dv_exceeded(inst);
+    err = dv_last_error(inst);
+    if (k == 0) snprintf(first, sizeof(first), "%s", err ? err : "");
+    else if (err == NULL || strcmp(err, first) != 0) {
+      same = 0;
+      printf("      (turns %llu: %s)\n", (unsigned long long)turns[k], err ? err : "");
+    }
+    dv_free(inst);
+  }
+  ok(tripped, "the budget still ends the loop");
+  ok(same, "and trips at the same place with turns as without");
+}
+
+
+static void stop_between_turns_ends_a_loop_pcall_cannot_save (void) {
+  static const char *src =
+    "while true do pcall(function() while true do end end) end\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 100000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=stop-between");
+  memset(&ws, 0, sizeof(ws));
+  ok(dv_run(inst, &ws) == DV_YIELDED, "a loop that never waits yields its turn");
+  ok(dv_resume(inst, 0) == DV_BUSY, "dv_resume refuses a program between turns");
+  dv_stop(inst);
+  ok(dv_continue(inst, &ws) == DV_STOPPED, "a stop between turns ends it");
+  ok(dv_continue(inst, &ws) == DV_STOPPED, "and it stays stopped");
+  dv_free(inst);
+}
+
+
+static void stop_mid_run (void *ud, dv_queue_id id) {
+  (void)id;
+  dv_stop((dv_instance *)ud);  /* what another thread would do */
+}
+
+static void stop_while_running_lands_in_the_hook (void) {
+  /* The stop arrives while dv_run is executing the loop, the way one from
+     another thread does. The turn is too long to ever run out, so only the
+     stop check can end it. */
+  static const char *src =
+    "local out = queue.declare('out', {capacity = 4, exported = true})\n"
+    "queue.push(out, 1)\n"
+    "while true do pcall(function() while true do end end) end\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, (uint64_t)1 << 50);
+  dv_set_notify(inst, stop_mid_run, inst);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=stop-mid-run");
+  memset(&ws, 0, sizeof(ws));
+  ok(dv_run(inst, &ws) == DV_STOPPED, "a stop set mid-run ends a loop inside pcall");
+  dv_free(inst);
+}
+
+
+static void stop_before_a_resume (void) {
+  static const char *src =
+    "local q = queue.declare('q', {capacity = 4})\n"
+    "queue.wait({q})\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=stop-parked");
+  memset(&ws, 0, sizeof(ws));
+  ok(dv_run(inst, &ws) == DV_IDLE, "a parked program");
+  dv_stop(inst);
+  ok(dv_resume(inst, 0) == DV_STOPPED, "a stop on a parked program lands at its resume");
+  dv_free(inst);
+}
+
+
+/* Runs 'src' with short turns: how many turns it took, or -1 if it did not
+   come back. Then a stop between turns must end it. */
+static void turns_then_stop (const char *src, const char *what) {
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  int turns = 0;
+  char msg[160];
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 10000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=checks");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED && turns < 20) {
+    turns++;
+    st = dv_continue(inst, &ws);
+  }
+  snprintf(msg, sizeof(msg), "%s hands back its turns", what);
+  ok(st == DV_YIELDED && turns == 20, msg);
+  dv_stop(inst);
+  snprintf(msg, sizeof(msg), "and a stop ends %s", what);
+  ok(dv_continue(inst, &ws) == DV_STOPPED, msg);
+  dv_free(inst);
+}
+
+
+static void checks_catch_recursion_tail_calls_and_iterators (void) {
+  turns_then_stop(
+    "local function f(d) if d == 0 then return 0 end return f(d-1) + f(d-1) end\n"
+    "return f(60)\n", "recursion with no loop");
+  turns_then_stop(
+    "local function f(n) return f(n + 1) end\nreturn f(0)\n",
+    "a tail call that never returns");
+  turns_then_stop(
+    "for _ in function() return 1 end do end\n", "a generic for");
+  turns_then_stop(
+    "while true do\n"
+    "  xpcall(function() while true do end end, function(e) return e end)\n"
+    "end\n", "a loop inside xpcall");
+  turns_then_stop(
+    "local co = coroutine.wrap(function() while true do end end)\nco()\n",
+    "a loop inside the program's own coroutine");
+  turns_then_stop(
+    "local co = coroutine.create(function()\n"
+    "  coroutine.wrap(function()\n"
+    "    while true do pcall(function() while true do end end) end\n"
+    "  end)()\n"
+    "end)\n"
+    "print(coroutine.resume(co))\n", "a pcall loop two coroutines deep");
+}
+
+
+static void a_coroutine_keeps_its_values_across_turns (void) {
+  /* A turn handed up out of a coroutine must not show up in it: every
+     value the generator yields arrives, in order, and nothing else does. */
+  static const char *src =
+    "local s, n = 0, 0\n"
+    "for v in coroutine.wrap(function()\n"
+    "  for i = 1, 300000 do coroutine.yield(i) end\n"
+    "end) do s = s + v; n = n + 1 end\n"
+    "assert(n == 300000 and s == 45000150000, n .. ' ' .. s)\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  int turns = 0;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 1000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=generator");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED) { turns++; st = dv_continue(inst, &ws); }
+  ok(turns > 10 && st == DV_DONE, "a generator takes turns and yields exactly its values");
+  if (st != DV_DONE) printf("      (%s: %s)\n", dv_status_name(st), dv_last_error(inst));
+  dv_free(inst);
+}
+
+
+static void a_program_that_took_turns_can_still_hibernate (void) {
+  /* A turn leaves by a hook yield, which marks the frame; the mark must be
+     gone once the program parks, or it could never be snapshotted. */
+  static const char *src =
+    "local q = queue.declare('q', {capacity = 4})\n"
+    "local n = 0\n"
+    "for i = 1, 200000 do n = n + i end\n"
+    "queue.wait({q})\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  size_t need = 0;
+  int turns = 0;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 1000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=turns-then-park");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED) { turns++; st = dv_continue(inst, &ws); }
+  ok(turns > 10 && st == DV_IDLE, "a program takes turns and then parks");
+  st = dv_snapshot(inst, NULL, NULL, 0, &need);
+  ok(st == DV_OK && need > 0, "and it can be snapshotted");
+  if (st != DV_OK) printf("      (%s: %s)\n", dv_status_name(st), dv_last_error(inst));
+  dv_free(inst);
+}
+
+
+/* Runs 'src' with turns of 'turn' checks and an optional instruction
+   budget; returns the final status and how many turns it took. */
+static dv_status run_turns (const char *src, uint64_t turn, uint64_t budget,
+                            int *turns, dv_instance **keep) {
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  *turns = 0;
+  if (inst == NULL) return DV_ERROR;
+  dv_set_turn(inst, turn);
+  if (budget != 0) dv_set_budget(inst, budget, 0);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=freeze");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED && *turns < 100000) { (*turns)++; st = dv_continue(inst, &ws); }
+  if (keep != NULL) *keep = inst; else dv_free(inst);
+  return st;
+}
+
+
+static void nothing_keeps_a_program_from_handing_back (void) {
+  static const char *cannot_yield[] = {
+    "xpcall(error, function() while true do end end)\n",
+    "setmetatable({}, {__gc = function()\n"
+    "  while true do pcall(function() while true do end end) end\n"
+    "end})\ncollectgarbage()\n",
+    "table.sort({3, 2, 1}, function(a, b) while true do end end)\n",
+    "string.gsub('a', 'a', function() while true do end end)\n",
+    "table.sort({3, 2, 1}, function(a, b)\n"
+    "  coroutine.wrap(function() while true do end end)()\n"
+    "end)\n",
+  };
+  size_t k;
+  int turns, ended = 1;
+  dv_instance *inst;
+  /* A budget caught in a loop used to raise forever inside one turn. */
+  ok(run_turns("while true do pcall(function() while true do end end) end\n",
+               100000, 2000000, &turns, &inst) == DV_ERROR && dv_exceeded(inst),
+     "a budget error caught in a loop still ends the program");
+  dv_free(inst);
+  /* A turn counts what is allocated, not only loop jumps and calls. */
+  run_turns("for i = 1, 1000 do local s = string.rep('x', 1 << 20) end\n",
+            100000, 0, &turns, NULL);
+  ok(turns >= 5, "allocating a gigabyte takes several turns, not one");
+  /* Code that cannot yield cannot hand back; after DV_OVERDUE_TURNS the
+     program ends, and no pcall on the way keeps it. */
+  for (k = 0; k < sizeof(cannot_yield) / sizeof(cannot_yield[0]); k++) {
+    dv_status st = run_turns(cannot_yield[k], 1000, 0, &turns, NULL);
+    if (st != DV_ERROR) {
+      ended = 0;
+      printf("      (case %u: %s)\n", (unsigned)k, dv_status_name(st));
+    }
+  }
+  ok(ended, "a loop in a handler, finalizer, callback or coroutine inside one ends");
+  ok(run_turns("local t = {}\n"
+               "for i = 1, 100000 do t[i] = (i * 7919) % 100000 end\n"
+               "table.sort(t, function(a, b) return a < b end)\n",
+               100000, 0, &turns, NULL) == DV_DONE,
+     "a large sort with a comparator still finishes");
+}
+
+
 int main (void) {
   printf("=== dv ABI contract ===\n");
   layout();
@@ -2977,6 +3276,15 @@ int main (void) {
 
   printf("\n=== budgets (9.4) ===\n");
   an_instruction_budget_aborts_a_runaway();
+  a_turn_hands_a_loop_back_and_continues_it();
+  turns_do_not_change_what_a_budget_counts();
+  stop_between_turns_ends_a_loop_pcall_cannot_save();
+  stop_while_running_lands_in_the_hook();
+  stop_before_a_resume();
+  checks_catch_recursion_tail_calls_and_iterators();
+  a_program_that_took_turns_can_still_hibernate();
+  a_coroutine_keeps_its_values_across_turns();
+  nothing_keeps_a_program_from_handing_back();
   a_budget_survives_a_guest_pcall();
   usage_keeps_counting_past_the_budget();
   a_budget_does_not_disturb_a_program_inside_it();
