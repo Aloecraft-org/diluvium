@@ -211,6 +211,25 @@ static int dv_msghandler (lua_State *L) {
    strings or tables ends about as soon as one spent looping. */
 #define DV_CHECK_BYTES_SHIFT	10
 
+/* The smallest allocation that counts toward a turn at all. */
+#define DV_CHECK_BIG	((size_t)1 << 16)
+
+/* A big allocation counts toward the turn (see 'dvchecks' in lstate.h), so
+   a turn spent copying large strings or tables ends about as soon as one
+   spent looping. At zero the next check calls 'dv_check'; nothing is done
+   from here. Small allocations do not count: they are too cheap to matter,
+   and out of the allocator's hot path. */
+static void charge_big (dv_instance *inst, uint64_t bytes) {
+  global_State *g;
+  if (inst == NULL || inst->L == NULL)
+    return;
+  g = G(inst->L);
+  g->dvchecks -= (l_mem)(bytes >> DV_CHECK_BYTES_SHIFT);
+  if (g->dvchecks <= 0)
+    g->dvchecks = 1;
+}
+
+
 /*
 ** The counting allocator. 9.4 lists "the allocator, already pluggable" as the
 ** memory mechanism, and this is that: refusing an allocation past the limit is
@@ -247,14 +266,8 @@ static void *dv_alloc (void *ud, void *ptr, size_t osize, size_t nsize) {
     }
     return NULL;
   }
-  if (inst != NULL && inst->L != NULL && nsize > old) {
-    /* Allocation counts toward the turn (see 'dvchecks' in lstate.h). At
-       zero the next check calls 'dv_check'; nothing is done from here. */
-    global_State *g = G(inst->L);
-    g->dvchecks -= (l_mem)((nsize - old) >> DV_CHECK_BYTES_SHIFT);
-    if (g->dvchecks <= 0)
-      g->dvchecks = 1;
-  }
+  if (l_unlikely(nsize > old && nsize - old >= DV_CHECK_BIG))
+    charge_big(inst, nsize - old);
   if (inst != NULL && inst->mem_limit != 0) {
     uint64_t after = inst->mem_used - old + (uint64_t)nsize;
     if (after > inst->mem_limit) {
