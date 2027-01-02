@@ -74,6 +74,46 @@ if made and made.status == 0 then
     os.remove(path("d"))
 end
 
+-- fs/stat: what a path is, without reading it
+host.fs.write(f, "12345")
+local st = host.call("fs/stat", { path = f })
+eq(st.exists, true, "fs/stat: a file exists")
+eq(st.kind, "file", "  and is a file")
+eq(st.size, 5, "  of its size")
+eq(st.readable, true, "  that this process may read")
+eq(st.writable, true, "  and write")
+st = host.call("fs/stat", { path = "." })
+eq(st.kind, "dir", "fs/stat: a directory is a dir")
+host.call("fs/remove", { path = f })
+st = host.call("fs/stat", { path = f })
+eq(st.exists, false, "fs/stat: an absent path is an answer, not an error")
+eq(st.kind, nil, "  with no kind")
+eq(st.writable, true, "  and writable where its directory takes a new file")
+st = host.call("fs/stat", { path = f .. "/under/a/file" })
+eq(st.exists, false, "fs/stat: nothing under a path that is not a directory")
+eq(st.writable, false, "  and nowhere to create it")
+eq(host.call("fs/stat", { path = "no-such-name-here" }).writable, true,
+   "fs/stat: a bare name would be created in the working directory")
+raises(function() host.call("fs/stat", {}) end, "args.path must be a string",
+       "fs/stat without a path says what it needs")
+
+-- fs/claim: nothing to grant here, so every well-formed claim is yes
+eq(host.call("fs/claim", { path = "anything" }), true, "fs/claim answers true")
+eq(host.call("fs/claim", { path = "x", access = "readwrite" }), true,
+   "fs/claim for writing answers true")
+raises(function() host.call("fs/claim", { path = "x", access = "all" }) end,
+       "args.access must be", "fs/claim refuses an access it does not know")
+
+-- exit: a status a process cannot report is refused and the program
+-- runs on. The call that does end it is made in a child, below.
+for _, args in ipairs({ { code = 256 }, { code = -1 }, { code = 1.5 },
+                        { code = "2" }, {} }) do
+    local _, est, ewhy = host.try("exit", args)
+    eq(est, "error", "exit refuses a status it cannot report")
+    eq(ewhy, "exit takes {code}, a whole number from 0 to 255",
+       "  in the words drt uses")
+end
+
 -- ---- exec ------------------------------------------------------------
 
 local probe = host.exec.try_run({ "sh", "-c", "exit 0" })
@@ -195,6 +235,23 @@ do
     eq(st3, "error", "too few parameters are refused")
     raises(function() db.query("selec nothing") end, "would not prepare",
            "a statement that does not parse raises with SQLite's reason")
+    -- exit, in a child: the status is the process's and nothing after
+    -- the call runs. The interpreter is the lowest index of 'arg'.
+    local lowest = 0
+    while arg and arg[lowest - 1] do lowest = lowest - 1 end
+    if lowest < 0 then
+        local prog = path("exit.lua")
+        local f = assert(io.open(prog, "w"))
+        f:write("print('before') host.call('exit', { code = 3 }) ",
+                "print('after')\n")
+        f:close()
+        local ended = host.exec.run({ arg[lowest], prog })
+        eq(ended.status, 3, "exit: the status is the process's")
+        eq(ended.stdout, "before\n", "exit: nothing after the call runs")
+        os.remove(prog)
+    else
+        print("skipped: no interpreter name to run the exit child with")
+    end
     -- the same file another handle, and another process, can read
     eq(host.sql.open(path("kv.sqlite")).query("select v from kv where k = 'a'")
        .rows[1][1], "one", "a second open of the same name sees the data")
@@ -209,7 +266,7 @@ for _, e in ipairs(host.capabilities()) do
     ok(e.granted == true and e.kind == "builtin", e.name .. " is granted")
 end
 for _, name in ipairs({ "time", "fs", "exec", "crypto", "sql",
-                        "capabilities" }) do
+                        "capabilities", "exit" }) do
     ok(fams[name] ~= nil, "capabilities lists " .. name)
 end
 

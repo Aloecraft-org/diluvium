@@ -197,6 +197,11 @@ extern "C" {
     /// the standard libraries.
     pub fn diluvium_openlibs(L: *mut lua_State);
 
+    /// `dlibs.h`. The source of `argcli` (`lib/argcli.lua`), static and
+    /// NUL-terminated, `*len` bytes long when `len` is not null. For a host
+    /// that answers `require` for a sealed instance.
+    pub fn diluvium_argcli_source(len: *mut usize) -> *const c_char;
+
     /// Variadic in `lua.h` (`int lua_gc(lua_State *, int what, ...)`). The
     /// options a standalone interpreter uses -- `LUA_GCRESTART`, `LUA_GCGEN`
     /// -- take no further arguments.

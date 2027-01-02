@@ -25,6 +25,7 @@
 #include "dlibm.h"
 #include "ddv.h"
 #include "dhostlib.h"
+#include "dargcli_src.h"
 
 
 /*
@@ -111,6 +112,34 @@ LUA_API void diluvium_openlibs (lua_State *L) {
   if (lua_getglobal(L, "math") == LUA_TTABLE)
     diluvium_libm_install(L, -1);
   lua_pop(L, 1);
+
+  /*
+  ** 'argcli' is the one library here written in Lua (lib/argcli.lua), and
+  ** the one that is not a global: a program asks for it by name, so a
+  ** program that never parses a command line never pays for the table. It
+  ** goes into 'package.preload' as the compiled chunk itself -- a Lua
+  ** function, so nothing new enters the permanents a snapshot names -- and
+  ** only where 'require' exists to find it. A sealed instance has no
+  ** 'package'; its host answers 'require' and takes the source from
+  ** 'diluvium_argcli_source'.
+  */
+  luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+  if (lua_getfield(L, -1, LUA_LOADLIBNAME) == LUA_TTABLE) {
+    if (lua_getfield(L, -1, "preload") == LUA_TTABLE) {
+      if (luaL_loadbufferx(L, DARGCLI_SRC, sizeof(DARGCLI_SRC) - 1,
+                           "=argcli", "t") != LUA_OK)
+        lua_error(L);  /* the embedded library does not compile: a build bug */
+      lua_setfield(L, -2, "argcli");
+    }
+    lua_pop(L, 1);  /* 'preload', or whatever stood where it should be */
+  }
+  lua_pop(L, 2);  /* 'package' (or nil) and the loaded table */
+}
+
+
+LUA_API const char *diluvium_argcli_source (size_t *len) {
+  if (len != NULL) *len = sizeof(DARGCLI_SRC) - 1;
+  return DARGCLI_SRC;
 }
 
 
