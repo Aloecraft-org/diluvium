@@ -55,6 +55,7 @@ lstring.c   a new userdata takes its keyid
 lobject.c   float-to-string prints . whatever LC_NUMERIC says
 lapi.c      lua_objectid: the creation identity of a table, closure, userdata or thread, 0 otherwise
 lauxlib.c   luaL_tolstring prints an object identity (#N) rather than an address where one exists
+lcorolib.c  coroutine.resume and the function coroutine.wrap makes hand a turn or stop from inside a coroutine on up to the host (dvturnfrom), by yielding their own thread with a continuation
 lvm.c       type-test R[A] in OP_SETLIST before reading it as a table (corrupt-bytecode guard the load-time verifier cannot make; other opcodes already test via luaV_fastget); a check at each loop back-jump (OP_JMP backwards, OP_FORLOOP, OP_TFORLOOP)
 ldo.c       a check at each call to a Lua function and each tail call, so recursion without a loop is checked
 ltm.c       same table type-test for the vararg-table path in luaT_getvarargs

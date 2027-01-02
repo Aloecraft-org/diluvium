@@ -3115,6 +3115,41 @@ static void checks_catch_recursion_tail_calls_and_iterators (void) {
     "while true do\n"
     "  xpcall(function() while true do end end, function(e) return e end)\n"
     "end\n", "a loop inside xpcall");
+  turns_then_stop(
+    "local co = coroutine.wrap(function() while true do end end)\nco()\n",
+    "a loop inside the program's own coroutine");
+  turns_then_stop(
+    "local co = coroutine.create(function()\n"
+    "  coroutine.wrap(function()\n"
+    "    while true do pcall(function() while true do end end) end\n"
+    "  end)()\n"
+    "end)\n"
+    "print(coroutine.resume(co))\n", "a pcall loop two coroutines deep");
+}
+
+
+static void a_coroutine_keeps_its_values_across_turns (void) {
+  /* A turn handed up out of a coroutine must not show up in it: every
+     value the generator yields arrives, in order, and nothing else does. */
+  static const char *src =
+    "local s, n = 0, 0\n"
+    "for v in coroutine.wrap(function()\n"
+    "  for i = 1, 300000 do coroutine.yield(i) end\n"
+    "end) do s = s + v; n = n + 1 end\n"
+    "assert(n == 300000 and s == 45000150000, n .. ' ' .. s)\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  int turns = 0;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 1000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=generator");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED) { turns++; st = dv_continue(inst, &ws); }
+  ok(turns > 10 && st == DV_DONE, "a generator takes turns and yields exactly its values");
+  if (st != DV_DONE) printf("      (%s: %s)\n", dv_status_name(st), dv_last_error(inst));
+  dv_free(inst);
 }
 
 
@@ -3186,6 +3221,7 @@ int main (void) {
   stop_before_a_resume();
   checks_catch_recursion_tail_calls_and_iterators();
   a_program_that_took_turns_can_still_hibernate();
+  a_coroutine_keeps_its_values_across_turns();
   a_budget_survives_a_guest_pcall();
   usage_keeps_counting_past_the_budget();
   a_budget_does_not_disturb_a_program_inside_it();

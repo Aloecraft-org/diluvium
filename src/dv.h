@@ -514,10 +514,12 @@ dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
 ** 'dv_resume' or 'dv_continue' returns DV_YIELDED, and 'dv_continue' picks
 ** the program up at the instruction it was on. It is a yield from a count
 ** hook armed for that one instruction, so a guest's 'pcall' cannot catch
-** it, and a budget counts the same with turns as without. It only happens on the
-** program's own thread and where that thread can yield: a loop entirely
-** inside a guest coroutine, or inside a C call such as a 'table.sort'
-** comparator, runs on until it is back on the program's thread.
+** it, and a budget counts the same with turns as without. Inside a guest
+** coroutine the turn is handed up through each 'coroutine.resume' (or
+** function from 'coroutine.wrap') on the way, and the guest sees none of it.
+** It cannot happen where the code cannot yield: a loop inside a C call such
+** as a 'table.sort' comparator, a finalizer or a message handler, or inside a
+** coroutine resumed from one, runs on until it is back where it can.
 **
 ** While an instance is between turns it is neither parked nor finished:
 ** 'dv_resume' and 'dv_snapshot' refuse it (a hook yield leaves CIST_HOOKYIELD
@@ -538,8 +540,8 @@ dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset);
 ** A running program stops at its next instruction on its own thread (the
 ** call arms a hook for one instruction; with a budget set, the budget's hook
 ** reads the stop within 1000 instructions instead). Inside a guest coroutine
-** it is read again when a turn runs out. It stops by a yield where the
-** thread can yield, which a 'pcall' cannot catch, and otherwise by an error
+** it is read when a turn runs out, and handed up as a turn is. It stops by
+** a yield where the code can yield, which a 'pcall' cannot catch, and otherwise by an error
 ** that is raised again at every check until the program is back where it
 ** can. The call it is in returns DV_STOPPED. A program that is not running
 ** returns DV_STOPPED from its next 'dv_run', 'dv_resume' or 'dv_continue'.

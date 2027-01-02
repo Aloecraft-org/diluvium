@@ -131,6 +131,8 @@ const char *dv_status_name (dv_status s) {
     case DV_BUSY: return "DV_BUSY";
     case DV_BUFFER_TOO_SMALL: return "DV_BUFFER_TOO_SMALL";
     case DV_QUEUE_DROPPED: return "DV_QUEUE_DROPPED";
+    case DV_YIELDED: return "DV_YIELDED";
+    case DV_STOPPED: return "DV_STOPPED";
   }
   return "DV_UNKNOWN_STATUS";
 }
@@ -268,6 +270,38 @@ static void *dv_alloc (void *ud, void *ptr, size_t osize, size_t nsize) {
 #define DV_CHECK_RETRY	1024
 
 /*
+** Leave by a yield for a stop or a due turn, from a hook. On the program's
+** own thread the host's resume returns. Inside a guest coroutine the yield
+** is marked in 'dvturnfrom', and 'coroutine.resume' and the functions
+** 'coroutine.wrap' makes hand it on up, thread by thread, until the host's
+** resume returns (lcorolib.c). Returns 0, without yielding, when this
+** thread cannot yield, or when the last hand-back from here could not get
+** out because a resumer on the way could not yield.
+*/
+static int leave (lua_State *L, dv_instance *inst) {
+  global_State *g = G(L);
+  if (g->dvturnfrom == luaE_dvturnfail(g)) {
+    g->dvturnfrom = NULL;
+    return 0;
+  }
+  if (!lua_isyieldable(L))
+    return 0;
+  if (inst->stop)
+    inst->stopped = 1;
+  else {
+    inst->turn_due = 0;
+    g->dvchecks = (l_mem)inst->turn_limit;
+  }
+  if (L != inst->co)
+    g->dvturnfrom = L;
+  else if (!inst->stop)
+    inst->yielded = 1;
+  lua_yield(L, 0);
+  return 1;
+}
+
+
+/*
 ** The instruction hook. Raises, never yields -- 9.4 says abort rather than
 ** schedule, and the reason is 10.7: a yield from a hook leaves CIST_HOOKYIELD on
 ** the frame and makes the instance uncapturable. Budgeting by yielding would have
@@ -284,15 +318,11 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
   inst->insn_used += DV_HOOK_STEP;
   /*
   ** A stop, then the budget, then a turn. A stop and a turn leave by a
-  ** yield, which no 'pcall' intercepts, and only on the program's own thread:
-  ** a yield from inside a guest coroutine would be answered by the guest, as
-  ** a value its own 'coroutine.resume' returned.
+  ** yield, which no 'pcall' intercepts ('leave' above).
   */
   if (inst->stop) {
     inst->stopped = 1;
-    if (L == inst->co && lua_isyieldable(L))
-      lua_yield(L, 0);
-    else
+    if (!leave(L, inst))
       luaL_error(L, "stopped by the host");  /* raised again at every check */
     return;
   }
@@ -335,12 +365,8 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
   /* After the budget, so a budget that runs out on a turn's last check
      trips there, as it does with no turns. 'dv_check' set 'turn_due'; it
      left this hook to act on it because this hook was already armed. */
-  if (inst->turn_due && L == inst->co && lua_isyieldable(L)) {
-    inst->turn_due = 0;
-    inst->yielded = 1;
-    G(L)->dvchecks = (l_mem)inst->turn_limit;
-    lua_yield(L, 0);
-  }
+  if (inst->turn_due)
+    (void)leave(L, inst);
 }
 
 
@@ -355,24 +381,13 @@ static void dv_insn_hook (lua_State *L, lua_Debug *ar) {
 static void dv_turn_hook (lua_State *L, lua_Debug *ar) {
   dv_instance *inst = (dv_instance *)G(L)->dvcheckud;
   (void)ar;
+  if ((inst->stop || inst->turn_due) && leave(L, inst))
+    return;
+  lua_sethook(L, NULL, 0, 0);
   if (inst->stop) {
     inst->stopped = 1;
-    if (L == inst->co && lua_isyieldable(L))
-      lua_yield(L, 0);
-    else {
-      lua_sethook(L, NULL, 0, 0);
-      luaL_error(L, "stopped by the host");  /* raised again at every try */
-    }
-    return;
+    luaL_error(L, "stopped by the host");  /* raised again at every try */
   }
-  if (inst->turn_due && L == inst->co && lua_isyieldable(L)) {
-    inst->turn_due = 0;
-    inst->yielded = 1;
-    G(L)->dvchecks = (l_mem)inst->turn_limit;
-    lua_yield(L, 0);
-    return;
-  }
-  lua_sethook(L, NULL, 0, 0);
 }
 
 
@@ -393,8 +408,8 @@ static void dv_check (lua_State *L) {
     return;
   }
   g->dvchecks = (l_mem)DV_CHECK_RETRY;  /* the hook sets a full turn */
-  if (!inst->stop && !(L == inst->co && lua_isyieldable(L)))
-    return;  /* a turn waits for the program's own thread */
+  if (!inst->stop && !lua_isyieldable(L))
+    return;  /* a turn waits for a point that can yield */
   if (lua_gethook(L) == dv_insn_hook)
     return;  /* the budget's hook is armed and acts within DV_HOOK_STEP */
   lua_sethook(L, dv_turn_hook, LUA_MASKCOUNT, 1);
@@ -1120,6 +1135,12 @@ static dv_status settle (dv_instance *inst, int status, int nres,
     inst->parked = 0;
     lua_settop(inst->co, 0);
     return DV_DONE;
+  }
+  if (status == LUA_YIELD && G(inst->L)->dvturnfrom == inst->co) {
+    /* Handed up from a guest coroutine by lcorolib.c: a turn or a stop. */
+    G(inst->L)->dvturnfrom = NULL;
+    if (!inst->stopped)
+      inst->yielded = 1;
   }
   if (status == LUA_YIELD && inst->stopped) {
     inst->finished = 1;

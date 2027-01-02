@@ -377,11 +377,20 @@ typedef struct global_State {
   l_mem dvchecks;
   void (*dvcheckf) (lua_State *L);
   void *dvcheckud;
+  /* Diluvium: the coroutine whose last yield was a turn or a stop handed
+     back from a hook, not a guest's own 'coroutine.yield'. 'coroutine.resume'
+     and the function 'coroutine.wrap' makes see it and yield their own
+     thread in turn, so the hand-back reaches the host (lcorolib.c). */
+  lua_State *dvturnfrom;
   LX mainth;  /* main thread of this state */
 } global_State;
 
 
 #define G(L)	(L->l_G)
+
+/* Diluvium: 'dvturnfrom' when a hand-back could not get out, because the
+   coroutine's resumer could not yield. An address no thread can have. */
+#define luaE_dvturnfail(g)	((lua_State *)&(g)->dvturnfrom)
 
 /* Diluvium: one check (see 'dvchecks' in global_State). */
 #define luaE_dvcheck(L)  \
