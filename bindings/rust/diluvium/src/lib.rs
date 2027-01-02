@@ -279,12 +279,13 @@ impl Config {
         self
     }
 
-    /// Hand control back every `instructions` VM instructions, as
-    /// [`Step::Yielded`], so a program in a loop that never waits cannot
-    /// keep its host from everything else. Not a budget: nothing ends.
-    /// Applied at load and at restore, like [`Config::budget`].
-    pub fn turn(mut self, instructions: u64) -> Self {
-        self.turn = Some(instructions);
+    /// Hand control back every `checks` checks, as [`Step::Yielded`], so a
+    /// program in a loop that never waits cannot keep its host from
+    /// everything else. The VM checks at each loop back-jump and each call
+    /// to a Lua function; no hook runs between turns. Not a budget: nothing
+    /// ends. Applied at load and at restore, like [`Config::budget`].
+    pub fn turn(mut self, checks: u64) -> Self {
+        self.turn = Some(checks);
         self
     }
 

@@ -3061,6 +3061,75 @@ static void stop_before_a_resume (void) {
 }
 
 
+/* Runs 'src' with short turns: how many turns it took, or -1 if it did not
+   come back. Then a stop between turns must end it. */
+static void turns_then_stop (const char *src, const char *what) {
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  int turns = 0;
+  char msg[160];
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 10000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=checks");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED && turns < 20) {
+    turns++;
+    st = dv_continue(inst, &ws);
+  }
+  snprintf(msg, sizeof(msg), "%s hands back its turns", what);
+  ok(st == DV_YIELDED && turns == 20, msg);
+  dv_stop(inst);
+  snprintf(msg, sizeof(msg), "and a stop ends %s", what);
+  ok(dv_continue(inst, &ws) == DV_STOPPED, msg);
+  dv_free(inst);
+}
+
+
+static void checks_catch_recursion_tail_calls_and_iterators (void) {
+  turns_then_stop(
+    "local function f(d) if d == 0 then return 0 end return f(d-1) + f(d-1) end\n"
+    "return f(60)\n", "recursion with no loop");
+  turns_then_stop(
+    "local function f(n) return f(n + 1) end\nreturn f(0)\n",
+    "a tail call that never returns");
+  turns_then_stop(
+    "for _ in function() return 1 end do end\n", "a generic for");
+  turns_then_stop(
+    "while true do\n"
+    "  xpcall(function() while true do end end, function(e) return e end)\n"
+    "end\n", "a loop inside xpcall");
+}
+
+
+static void a_program_that_took_turns_can_still_hibernate (void) {
+  /* A turn leaves by a hook yield, which marks the frame; the mark must be
+     gone once the program parks, or it could never be snapshotted. */
+  static const char *src =
+    "local q = queue.declare('q', {capacity = 4})\n"
+    "local n = 0\n"
+    "for i = 1, 200000 do n = n + i end\n"
+    "queue.wait({q})\n";
+  dv_instance *inst = dv_new(NULL);
+  dv_waitset ws;
+  dv_status st;
+  size_t need = 0;
+  int turns = 0;
+  if (inst == NULL) { ok(0, "an instance"); return; }
+  dv_set_turn(inst, 1000);
+  dv_load(inst, (const uint8_t *)src, strlen(src), "=turns-then-park");
+  memset(&ws, 0, sizeof(ws));
+  st = dv_run(inst, &ws);
+  while (st == DV_YIELDED) { turns++; st = dv_continue(inst, &ws); }
+  ok(turns > 10 && st == DV_IDLE, "a program takes turns and then parks");
+  st = dv_snapshot(inst, NULL, NULL, 0, &need);
+  ok(st == DV_OK && need > 0, "and it can be snapshotted");
+  if (st != DV_OK) printf("      (%s: %s)\n", dv_status_name(st), dv_last_error(inst));
+  dv_free(inst);
+}
+
+
 int main (void) {
   printf("=== dv ABI contract ===\n");
   layout();
@@ -3100,6 +3169,8 @@ int main (void) {
   stop_between_turns_ends_a_loop_pcall_cannot_save();
   stop_while_running_lands_in_the_hook();
   stop_before_a_resume();
+  checks_catch_recursion_tail_calls_and_iterators();
+  a_program_that_took_turns_can_still_hibernate();
   a_budget_survives_a_guest_pcall();
   usage_keeps_counting_past_the_budget();
   a_budget_does_not_disturb_a_program_inside_it();

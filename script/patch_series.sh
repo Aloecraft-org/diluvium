@@ -49,13 +49,14 @@ ldump.c     XOR scramble of code/constant strings for secure protos; taint pass
 lundump.c   XOR unscramble per string flag; forced copy of fixed buffers
 lundump.h   LUAC_FORMAT 0x46 (Diluvium bytecode format byte)
 ltable.c    table, closure, userdata and thread keys hash by keyid, a per-state creation counter, not by address (pairs order over object keys identical on every run and platform; light userdata and C functions stay by address)
-lstate.h    the keyid counter in global_State, and the keyid a thread carries
-lstate.c    the counter starts at zero; a thread takes its keyid in preinit_thread
+lstate.h    the keyid counter in global_State, and the keyid a thread carries; the check countdown (dvchecks) a host uses to take back a program that never waits
+lstate.c    the counter starts at zero; a thread takes its keyid in preinit_thread; the check countdown starts full with a callback that refills it
 lstring.c   a new userdata takes its keyid
 lobject.c   float-to-string prints . whatever LC_NUMERIC says
 lapi.c      lua_objectid: the creation identity of a table, closure, userdata or thread, 0 otherwise
 lauxlib.c   luaL_tolstring prints an object identity (#N) rather than an address where one exists
-lvm.c       type-test R[A] in OP_SETLIST before reading it as a table (corrupt-bytecode guard the load-time verifier cannot make; other opcodes already test via luaV_fastget)
+lvm.c       type-test R[A] in OP_SETLIST before reading it as a table (corrupt-bytecode guard the load-time verifier cannot make; other opcodes already test via luaV_fastget); a check at each loop back-jump (OP_JMP backwards, OP_FORLOOP, OP_TFORLOOP)
+ldo.c       a check at each call to a Lua function and each tail call, so recursion without a loop is checked
 ltm.c       same table type-test for the vararg-table path in luaT_getvarargs
 luaconf.h   fixed string hash seed (deterministic pairs order); the ^ operator routed through the vendored pow under DV_NUMERIC
 lua.h       Diluvium version/branding strings; lua_objectid

@@ -370,11 +370,23 @@ typedef struct global_State {
   TString *strcache[STRCACHE_N][STRCACHE_M];  /* cache for strings in API */
   lua_WarnFunction warnf;  /* warning function */
   void *ud_warn;         /* auxiliary data to 'warnf' */
+  /* Diluvium: checks. 'dvchecks' counts down at each loop back-jump and
+     each call to a Lua function; at zero the VM calls 'dvcheckf', which
+     resets it. That is how a host takes back a program that never waits
+     without a hook on every instruction. See 'luaE_dvcheck' below. */
+  l_mem dvchecks;
+  void (*dvcheckf) (lua_State *L);
+  void *dvcheckud;
   LX mainth;  /* main thread of this state */
 } global_State;
 
 
 #define G(L)	(L->l_G)
+
+/* Diluvium: one check (see 'dvchecks' in global_State). */
+#define luaE_dvcheck(L)  \
+	{ global_State *g_ = G(L); \
+	  if (l_unlikely(--g_->dvchecks <= 0)) g_->dvcheckf(L); }
 #define mainthread(G)	(&(G)->mainth.l)
 
 /*

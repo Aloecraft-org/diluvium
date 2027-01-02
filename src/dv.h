@@ -502,15 +502,19 @@ dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
                          uint64_t memory_kb);
 
 /*
-** Turns: hand control back to the host every 'instructions' VM instructions,
-** so one program in a loop that never waits cannot keep its host from
-** everything else. 0, the default, is no turns. Set before 'dv_run', like a
-** budget.
+** Turns: hand control back to the host every 'checks' checks, so one program
+** in a loop that never waits cannot keep its host from everything else. The
+** VM makes a check at each loop back-jump (a backward jump, a numeric 'for'
+** step, a generic 'for' step) and at each call to a Lua function, tail calls
+** included, so recursion with no loop is checked too. A check is a counter
+** going down; no hook runs between turns. 0, the default, is no turns. Set
+** before 'dv_run', like a budget.
 **
 ** A turn is not a budget. Nothing ends when one runs out: 'dv_run',
 ** 'dv_resume' or 'dv_continue' returns DV_YIELDED, and 'dv_continue' picks
-** the program up at the instruction it was on. It is a yield from the count
-** hook, so a guest's 'pcall' cannot catch it. It only happens on the
+** the program up at the instruction it was on. It is a yield from a count
+** hook armed for that one instruction, so a guest's 'pcall' cannot catch
+** it, and a budget counts the same with turns as without. It only happens on the
 ** program's own thread and where that thread can yield: a loop entirely
 ** inside a guest coroutine, or inside a C call such as a 'table.sort'
 ** comparator, runs on until it is back on the program's thread.
@@ -519,7 +523,7 @@ dv_status dv_set_budget (dv_instance *inst, uint64_t instructions,
 ** 'dv_resume' and 'dv_snapshot' refuse it (a hook yield leaves CIST_HOOKYIELD
 ** on the frame, which hibernation cannot carry).
 */
-dv_status dv_set_turn (dv_instance *inst, uint64_t instructions);
+dv_status dv_set_turn (dv_instance *inst, uint64_t checks);
 
 /*
 ** Continue a program that returned DV_YIELDED. Returns what 'dv_run' returns.
@@ -531,8 +535,10 @@ dv_status dv_continue (dv_instance *inst, dv_waitset *out_waitset);
 ** another thread is inside 'dv_run', 'dv_resume' or 'dv_continue' on this
 ** instance; the caller keeps the instance alive until that call returns.
 **
-** A running program stops at its next count-hook check, which needs a budget
-** or turns to be set: the hook is what checks. It stops by a yield where the
+** A running program stops at its next instruction on its own thread (the
+** call arms a hook for one instruction; with a budget set, the budget's hook
+** reads the stop within 1000 instructions instead). Inside a guest coroutine
+** it is read again when a turn runs out. It stops by a yield where the
 ** thread can yield, which a 'pcall' cannot catch, and otherwise by an error
 ** that is raised again at every check until the program is back where it
 ** can. The call it is in returns DV_STOPPED. A program that is not running

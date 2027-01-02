@@ -694,6 +694,7 @@ int luaD_pretailcall (lua_State *L, CallInfo *ci, StkId func,
       ci->u.l.savedpc = p->code;  /* starting point */
       ci->callstatus |= CIST_TAIL;
       L->top.p = func + narg1;  /* set top */
+      luaE_dvcheck(L);  /* Diluvium: a tail call is a check too */
       return -1;
     }
     default: {  /* not a function */
@@ -737,6 +738,7 @@ CallInfo *luaD_precall (lua_State *L, StkId func, int nresults) {
       for (; narg < nfixparams; narg++)
         setnilvalue2s(L->top.p++);  /* complete missing arguments */
       lua_assert(ci->top.p <= L->stack_last.p);
+      luaE_dvcheck(L);  /* Diluvium: a call, so recursion is checked */
       return ci;
     }
     default: {  /* not a function */
