@@ -1,2 +1,0 @@
-fixed:
-  - "A turn or a stop now reaches the host from a loop inside the program's own coroutine. Before, a program looping in a coroutine it made never handed back its turn, so a host driving programs by turns (DRT's swarm) froze, parent programs included. `coroutine.resume` and the functions `coroutine.wrap` makes now hand the turn on up by yielding their own thread, and the guest sees nothing of it. Code that cannot yield, such as a `table.sort` comparator, a finalizer or a message handler, still cannot hand one back (issue 68)."

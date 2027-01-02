@@ -12,7 +12,7 @@ holds upstream Lua's own tags, so a bare `v5.4.7` is Lua's -- Diluvium's
 are the tags recorded here, and the Lua base each release embeds is the
 `Lua x.y.z` fact on its entry.
 
-## [0.17.5] - 2026-12-29
+## [0.17.5] - 2027-01-02
 
 `v0.17.5` &middot; Lua 5.5.1 &middot; bytecode format `0x46`
 
@@ -23,6 +23,12 @@ nothing installed beside it. The `diluvium` binary answers the host
 calls it uses (`fs/stat`, `fs/claim`) and a new `exit {code}`, so a
 sealed program can end with a usage error and status 2.
 
+**A host can drive programs by turns and stop them.** `dv_set_turn`
+hands control back every n checks and `dv_stop` ends a program from
+any thread. A program can no longer hold its host by catching the
+error that ends it, or by looping inside its own coroutine or in
+code that cannot yield.
+
 The REPL's banner names the Diluvium release, and Ctrl-C on an
 empty line says how to leave.
 
@@ -31,6 +37,8 @@ empty line says how to leave.
 - `argcli`, a command-line library: `require("argcli")` turns a table into subcommands nested to any depth, short and long flags, typed values (`string`, `integer`, `number`, `boolean`, `path`) checked against `min`, `max`, `choices`, `required` and path conditions, `-h`/`--help` at every level, and tab completion for bash, zsh and fish (`--argcli-completions <shell>`). Written in Lua (`lib/argcli.lua`) and carried inside the binary, so nothing is installed beside it. `diluvium_argcli_source()` hands the text to a host that answers `require` for a sealed instance. `examples/02-argcli` runs it.
 - The `diluvium` binary answers the host call `fs/stat`: `{exists, kind, size, readable, writable}` for a path, without reading it. A path that is not there is an answer, and its `writable` says whether it could be created. It also answers `fs/claim` (`{path, access}`), which `argcli` sends for every path argument so that a host granting by path can grant what was typed; the binary has nothing to grant and answers yes.
 - The call `exit {code}`, as in `host.call("exit", {code = 2})`, ends a program with that exit status (0 to 255). The `diluvium` binary answers it; a code outside the range is answered `error` and the program runs on.
+- `dv_set_turn(inst, n)` hands control back to the host every n checks. The VM makes a check at each loop back-jump and each call to a Lua function, tail calls included, so recursion with no loop is caught too. A check is a counter going down, and no hook runs between turns. `dv_run`, `dv_resume` and the new `dv_continue` return the new status `DV_YIELDED`, and `dv_continue` goes on from the same instruction. A guest's `pcall` or `xpcall` cannot catch it. It is not a budget: nothing ends. Rust: `Config::turn`, `Step::Yielded`, `Instance::continue_turn`.
+- `dv_stop(inst)` asks a program to stop, from any thread, while it runs or while it is parked. A running program stops at its next instruction on its own thread, or when its turn runs out. A stop inside a guest `pcall` or `xpcall` still ends it. The call returns the new status `DV_STOPPED`. Rust: `Instance::stop`, `Instance::stopper()` for another thread, `Error::Stopped`.
 
 ### Changed
 
@@ -43,6 +51,10 @@ empty line says how to leave.
 ### Fixed
 
 - The static Linux (musl) binaries and every `luac` now carry the release from `VERSION`, so `_DILUVIUM.version` and the banner name the release there too instead of the Lua base `5.5.1`.
+- A program can no longer keep its host from running by catching the error that ends it. A budget error caught with `pcall` and looped on used to raise forever inside one turn; now the program gets the first error, and the next one ends it, and no `pcall`, `xpcall`, `coroutine.resume` or finalizer keeps that one. A stop inside code that cannot yield ends the program the same way.
+- A loop in code that cannot yield (an `xpcall` message handler, a `__gc` finalizer, a `table.sort` or `string.gsub` callback, or a coroutine resumed from one) used to freeze a host that drives programs by turns. After 100 turns past a due turn, the program is now ended with an error saying so.
+- Memory a program allocates now counts toward its turn, one check per KiB for allocations of 64 KiB or more, so a loop that copies large strings hands back about as often as one that only loops.
+- A turn or a stop now reaches the host from a loop inside the program's own coroutine. Before, a program looping in a coroutine it made never handed back its turn, so a host driving programs by turns (DRT's swarm) froze, parent programs included. `coroutine.resume` and the functions `coroutine.wrap` makes now hand the turn on up by yielding their own thread, and the guest sees nothing of it. Code that cannot yield, such as a `table.sort` comparator, a finalizer or a message handler, still cannot hand one back (issue 68).
 
 
 ## [0.17.4] - 2026-11-02
